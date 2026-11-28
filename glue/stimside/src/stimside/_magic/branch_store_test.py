@@ -891,6 +891,122 @@ def test_float_drift_err3_and_impossible_outcome_1e13() -> None:
         s01.close()
 
 
+def test_meas_drift_window_normalization_symmetry_and_postselect() -> None:
+    """F-01 regression: legal drift window (|p0+p1-1| <= 1e-8) normalizes p0/(p0+p1) symmetrically."""
+    with bk.BranchStore(1) as store:
+        s0 = _make_basis_state(1, 0)
+        s1 = _make_basis_state(1, 1)
+        try:
+            # Case A: p0 = 1 + 5e-9, p1 = 1e-10 (both outcomes possible, previously saturated to p0=1.0).
+            # Case B: symmetric swap (p0 = 1e-10, p1 = 1 + 5e-9).
+            # Case C: p0 = 1 - 5e-9, p1 = 1e-8 (previously distorted 1 - p0_out by 50%).
+            # Case D: rounding edge p1_norm slightly above 1e-13 (p0 = 1 + 5e-9, p1 = 1.000000015e-13).
+            both_cases = [
+                ("case_a", 1.0 + 5e-9, 1e-10, 100),
+                ("case_b", 1e-10, 1.0 + 5e-9, 200),
+                ("case_c", 1.0 - 5e-9, 1e-8, 300),
+                ("case_edge_above", 1.0 + 5e-9, 1.000000015e-13, 400),
+                ("case_round_edge", 1.0 + 5e-9, 1e-13 * (1.0 + 5e-9) + 1e-17, 500),
+            ]
+            p0_results: dict[str, float] = {}
+            for name, p0_raw, p1_raw, eid in both_cases:
+                nid = store.node_from_branches([math.sqrt(p0_raw), math.sqrt(p1_raw)], [s0, s1])
+                p0_exp = p0_raw / (p0_raw + p1_raw)
+                p0_m, c0, c1, mt, _, _ = store.step_meas(nid, eid, bk.MBR_KIND_MEAS, [0], [1], 0)
+                p0_pk = store.step_peek(nid, eid + 1, [0], [1], 0)
+                assert mt == bk.MBR_MEAS_FORKED, name
+                assert c0 >= 0 and c1 >= 0, (name, c0, c1)
+                assert p0_m == p0_pk, (name, p0_m, p0_pk)
+                assert abs(p0_m - p0_exp) <= 1e-15, (name, p0_m, p0_exp)
+                assert p0_m > 1e-13 and (1.0 - p0_m) > 1e-13, (name, p0_m)
+                assert abs(float(np.linalg.norm(store.node_dense(c0))) - 1.0) < 1e-12
+                assert abs(float(np.linalg.norm(store.node_dense(c1))) - 1.0) < 1e-12
+                p0_results[name] = p0_m
+
+                # Postselect must succeed for BOTH desired=0 and desired=1 with accurate log_mass.
+                for desired in (0, 1):
+                    fx = np.zeros((1, 1), dtype=np.uint64)
+                    fz = np.zeros((1, 1), dtype=np.uint64)
+                    nodes = np.array([nid], dtype=np.int64)
+                    peaks = np.ones(1, dtype=np.int16)
+                    lm = np.zeros(1, dtype=np.float64)
+                    fail = store.batch_step_postselect(
+                        eid + 2,
+                        np.array([0], dtype=np.uint64),
+                        np.array([1], dtype=np.uint64),
+                        0,
+                        np.array([desired], dtype=np.uint8),
+                        fx,
+                        fz,
+                        nodes,
+                        peaks,
+                        lm,
+                    )
+                    assert fail == -1, (name, desired, fail)
+                    exp_p = p0_m if desired == 0 else (1.0 - p0_m)
+                    assert abs(lm[0] - math.log(exp_p)) < 1e-12, (name, desired, lm[0])
+
+                # batch_step_meas selecting outcome 0 (u=0.0) and outcome 1 (u=nextafter(1,0)) both have finite log_mass.
+                for u_val, exp_m in ((0.0, 0), (math.nextafter(1.0, 0.0), 1)):
+                    fx = np.zeros((1, 1), dtype=np.uint64)
+                    fz = np.zeros((1, 1), dtype=np.uint64)
+                    nodes = np.array([nid], dtype=np.int64)
+                    peaks = np.ones(1, dtype=np.int16)
+                    lm = np.zeros(1, dtype=np.float64)
+                    tm = np.zeros(1, dtype=np.uint8)
+                    pc = np.zeros(1, dtype=np.float64)
+                    store.batch_step_meas(
+                        eid + 3,
+                        bk.MBR_KIND_MEAS,
+                        np.array([0], dtype=np.uint64),
+                        np.array([1], dtype=np.uint64),
+                        0,
+                        np.array([u_val], dtype=np.float64),
+                        fx,
+                        fz,
+                        nodes,
+                        peaks,
+                        log_mass=lm,
+                        out_true_m=tm,
+                        out_p_chosen=pc,
+                    )
+                    assert int(tm[0]) == exp_m, (name, u_val, tm[0])
+                    assert math.isfinite(float(lm[0])) and pc[0] > 1e-13, (name, u_val, lm[0], pc[0])
+
+            # Exact 0/1 symmetry between Case A and Case B.
+            assert abs((1.0 - p0_results["case_a"]) - p0_results["case_b"]) < 1e-15
+
+            # Boundary case: p0 = 1 + 5e-9, p1 = 1.000000005e-13 -> p1 / (p0 + p1) <= 1e-13 -> impossible!
+            nid_b = store.node_from_branches([math.sqrt(1.0 + 5e-9), math.sqrt(1.000000005e-13)], [s0, s1])
+            p0_b, c0_b, c1_b, mt_b, _, _ = store.step_meas(nid_b, 600, bk.MBR_KIND_MEAS, [0], [1], 0)
+            p0_b_pk = store.step_peek(nid_b, 601, [0], [1], 0)
+            assert mt_b == bk.MBR_MEAS_FORKED
+            assert p0_b == 1.0 and p0_b_pk == 1.0 and c0_b >= 0 and c1_b == -1
+            # Postselect desired=1 must consistently report impossible (fail_shot=0), desired=0 succeeds.
+            fx = np.zeros((1, 1), dtype=np.uint64)
+            fz = np.zeros((1, 1), dtype=np.uint64)
+            nodes = np.array([nid_b], dtype=np.int64)
+            peaks = np.ones(1, dtype=np.int16)
+            lm = np.zeros(1, dtype=np.float64)
+            assert (
+                store.batch_step_postselect(
+                    602, np.array([0], np.uint64), np.array([1], np.uint64), 0,
+                    np.array([1], np.uint8), fx, fz, nodes, peaks, lm,
+                )
+                == 0
+            )
+            assert (
+                store.batch_step_postselect(
+                    602, np.array([0], np.uint64), np.array([1], np.uint64), 0,
+                    np.array([0], np.uint8), fx, fz, nodes, peaks, lm,
+                )
+                == -1
+            )
+        finally:
+            s0.close()
+            s1.close()
+
+
 def test_all_8_transition_kinds_section7_counters_multiword_and_leaks() -> None:
     """Exercise all 8 kinds (hits & misses), all Section 7 counters, branches_hist, n=65/130 & leaks."""
     n = 3

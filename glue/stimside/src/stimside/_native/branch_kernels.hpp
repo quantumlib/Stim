@@ -2640,16 +2640,27 @@ inline int32_t store_meas_or_peek(
 
     const double p0 = branches_norm2(store, b0);
     const double p1 = branches_norm2(store, b1);
-    if (!std::isfinite(p0) || !std::isfinite(p1) || std::fabs(p0 + p1 - 1.0) > kDriftTol) {
+    if (!std::isfinite(p0) || !std::isfinite(p1) || p0 < -1e-12 || p1 < -1e-12
+        || std::fabs(p0 + p1 - 1.0) > kDriftTol) {
         return kErrFloatDrift;
     }
-    if (p0 <= kImpossibleProb && p1 <= kImpossibleProb) {
+    const double p0_clamped = std::max(0.0, p0);
+    const double p1_clamped = std::max(0.0, p1);
+    const double p_tot = p0_clamped + p1_clamped;
+    if (!(p_tot > 0.0) || !std::isfinite(p_tot)) {
+        return kErrFloatDrift;
+    }
+    const double p0_norm = std::clamp(p0_clamped / p_tot, 0.0, 1.0);
+    const double p1_norm = std::clamp(p1_clamped / p_tot, 0.0, 1.0);
+    if (p0_norm <= kImpossibleProb && p1_norm <= kImpossibleProb) {
         return kErrFloatDrift;
     }
 
-    const bool has0 = (p0 > kImpossibleProb);
-    const bool has1 = (p1 > kImpossibleProb);
-    const double p0_out = !has0 ? 0.0 : (!has1 ? 1.0 : std::clamp(p0, 0.0, 1.0));
+    const bool has0 = (p0_norm > kImpossibleProb);
+    const bool has1 = (p1_norm > kImpossibleProb);
+    const double p0_out = !has0
+        ? 0.0
+        : (!has1 ? 1.0 : std::min(p0_norm, 1.0 - kImpossibleProb));
 
     if (is_peek) {
         store.peek.emplace(PeekKey{node_id, event_id}, p0_out);
@@ -4734,6 +4745,10 @@ int32_t mbr_batch_step_meas(
                 return mbr::kErrInvalidArg;
             }
             if (!mbr::tail_clear(&fx[s * nw], n, nw) || !mbr::tail_clear(&fz[s * nw], n, nw)) {
+                return mbr::kErrInvalidArg;
+            }
+            const double u_s = uniforms[s];
+            if (!std::isfinite(u_s) || u_s < 0.0 || u_s >= 1.0) {
                 return mbr::kErrInvalidArg;
             }
             if (first_active == batch_size) first_active = s;

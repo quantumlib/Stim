@@ -3795,3 +3795,275 @@ def test_wp6_shared_store_batch_step_threads_and_fork() -> None:
     gc.collect()
     assert bk.BranchState.live_states() == 0
     assert bk.BranchStore.live_stores() == 0
+
+
+def test_batch_step_meas_uniforms_validation_and_atomicity() -> None:
+    """F-02 regression: reject non-finite / out-of-[0, 1) uniforms on active shots atomically."""
+    with bk.BranchStore(2) as st:
+        nid = st.step_rotations(
+            0,
+            1,
+            bk.MBR_KIND_T,
+            0,
+            np.array([[1]], dtype=np.uint64),
+            np.array([[0]], dtype=np.uint64),
+            np.array([0], dtype=np.uint8),
+            np.array([1], dtype=np.uint8),
+        )
+        mx = np.array([0], dtype=np.uint64)
+        mz = np.array([1], dtype=np.uint64)
+        kx = np.array([1], dtype=np.uint64)
+        kz = np.array([0], dtype=np.uint64)
+
+        for bad_u in (float("nan"), float("-inf"), float("inf"), -1e-15, 1.0, 2.0):
+            # Shot 0 valid, shot 1 invalid -> BOTH shots & store must stay byte-identical on error.
+            fx = np.array([[0], [1]], dtype=np.uint64)
+            fz = np.array([[0], [2]], dtype=np.uint64)
+            nodes = np.array([nid, nid], dtype=np.int64)
+            peaks = np.array([1, 2], dtype=np.int16)
+            lm = np.array([0.25, -0.5], dtype=np.float64)
+            tm = np.array([7, 9], dtype=np.uint8)
+            pc = np.array([-1.0, -2.0], dtype=np.float64)
+
+            fx0, fz0 = fx.copy(), fz.copy()
+            nodes0, peaks0, lm0, tm0, pc0 = (
+                nodes.copy(),
+                peaks.copy(),
+                lm.copy(),
+                tm.copy(),
+                pc.copy(),
+            )
+            nc0 = st.node_count
+            cnt0 = st.counters()
+
+            with pytest.raises(ValueError):
+                st.batch_step_meas(
+                    10,
+                    bk.MBR_KIND_MEAS,
+                    mx,
+                    mz,
+                    0,
+                    np.array([0.25, bad_u], dtype=np.float64),
+                    fx,
+                    fz,
+                    nodes,
+                    peaks,
+                    log_mass=lm,
+                    kick_x=kx,
+                    kick_z=kz,
+                    out_true_m=tm,
+                    out_p_chosen=pc,
+                )
+            assert np.array_equal(fx, fx0) and np.array_equal(fz, fz0)
+            assert np.array_equal(nodes, nodes0) and np.array_equal(peaks, peaks0)
+            assert np.array_equal(lm, lm0) and np.array_equal(tm, tm0) and np.array_equal(pc, pc0)
+            assert st.node_count == nc0 and st.counters() == cnt0
+
+        # Boundary valid values 0.0 and nextafter(1.0, 0.0) succeed cleanly.
+        fx = np.zeros((2, 1), dtype=np.uint64)
+        fz = np.zeros((2, 1), dtype=np.uint64)
+        nodes = np.array([nid, nid], dtype=np.int64)
+        peaks = np.ones(2, dtype=np.int16)
+        lm = np.zeros(2, dtype=np.float64)
+        tm = np.zeros(2, dtype=np.uint8)
+        pc = np.zeros(2, dtype=np.float64)
+        st.batch_step_meas(
+            11,
+            bk.MBR_KIND_MEAS,
+            mx,
+            mz,
+            0,
+            np.array([0.0, math.nextafter(1.0, 0.0)], dtype=np.float64),
+            fx,
+            fz,
+            nodes,
+            peaks,
+            log_mass=lm,
+            out_true_m=tm,
+            out_p_chosen=pc,
+        )
+        assert list(tm) == [0, 1]
+        assert np.all(np.isfinite(lm)) and np.all(pc > 0.0)
+
+        # Inactive shot (sel_mask=False) with NaN / inf / 2.0 is ignored and left untouched.
+        fx = np.array([[0], [3]], dtype=np.uint64)
+        fz = np.array([[0], [1]], dtype=np.uint64)
+        nodes = np.array([nid, nid], dtype=np.int64)
+        peaks = np.array([1, 5], dtype=np.int16)
+        lm = np.array([0.0, -3.5], dtype=np.float64)
+        tm = np.array([0, 9], dtype=np.uint8)
+        pc = np.array([0.0, -4.0], dtype=np.float64)
+        st.batch_step_meas(
+            12,
+            bk.MBR_KIND_MEAS,
+            mx,
+            mz,
+            0,
+            np.array([0.0, float("nan")], dtype=np.float64),
+            fx,
+            fz,
+            nodes,
+            peaks,
+            sel_mask=np.array([True, False], dtype=np.bool_),
+            log_mass=lm,
+            out_true_m=tm,
+            out_p_chosen=pc,
+        )
+        assert nodes[1] == nid and peaks[1] == 5 and lm[1] == -3.5 and tm[1] == 9 and pc[1] == -4.0
+        assert fx[1, 0] == 3 and fz[1, 0] == 1
+
+    gc.collect()
+    assert bk.BranchState.live_states() == 0
+    assert bk.BranchStore.live_stores() == 0
+
+
+def test_cpp_batch_spill_boundaries_fk_heap_dedup_and_shot_idx() -> None:
+    """F-05 regression: exercise n_axes=0/35 (fk_heap), BatchDedupNodeSb 127..130, BatchShotIdx 4095..4097."""
+    # 1. mbr_batch_step_rotations with n_axes=0 (no-op) and n_axes=35 (> 32 fk_stack -> fk_heap spill).
+    n = 6
+    with bk.BranchStore(n) as st:
+        # Put all 6 qubits in |+> so diagonal Z-rotations have nontrivial action.
+        qx = np.array([[1 << q] for q in range(n)], dtype=np.uint64)
+        qz = np.array([[1 << q] for q in range(n)], dtype=np.uint64)
+        qk = np.full(n, 3, dtype=np.uint8)  # R(-Y) -> |+>
+        fx0 = np.zeros((2, 1), dtype=np.uint64)
+        fz0 = np.zeros((2, 1), dtype=np.uint64)
+        nodes = np.zeros(2, dtype=np.int64)
+        peaks = np.ones(2, dtype=np.int16)
+        st.batch_step_qturns(1, bk.MBR_KIND_CFAULT, qx, qz, qk, fx0, fz0, nodes, peaks)
+        base_nid = int(nodes[0])
+
+        # n_axes = 0 must preserve the quantum state identically.
+        empty_u64 = np.zeros((0, 1), dtype=np.uint64)
+        empty_u8 = np.zeros(0, dtype=np.uint8)
+        empty_u32 = np.zeros(0, dtype=np.uint32)
+        st.batch_step_rotations(
+            2, bk.MBR_KIND_T, empty_u64, empty_u64, empty_u64, empty_u64, empty_u8, empty_u8, empty_u32,
+            fx0, fz0, nodes, peaks,
+        )
+        assert int(nodes[0]) == int(nodes[1])
+        assert _phase_aligned_diff(st.node_dense(int(nodes[0]), "big"), st.node_dense(base_nid, "big")) < 1e-14
+
+        # n_axes = 35 commuting Z-type Paulis on n=6 (35 distinct non-zero masks in 1..63).
+        z_masks = [m for m in range(1, 36)]
+        ax_x = np.zeros((35, 1), dtype=np.uint64)
+        ax_z = np.array([[m] for m in z_masks], dtype=np.uint64)
+        ax_k = np.zeros(35, dtype=np.uint8)
+        ax_e = np.array([(i % 7) + 1 for i in range(35)], dtype=np.uint8)
+        # Flip mask bit 0 tracks X-anticommutation with qubit 0; test shot 0 (fx=0) and shot 1 (fx=1).
+        flip_masks = np.array([1 if (m & 1) else 0 for m in z_masks], dtype=np.uint32)
+        fx = np.array([[0], [1]], dtype=np.uint64)
+        fz = np.zeros((2, 1), dtype=np.uint64)
+        nodes = np.array([base_nid, base_nid], dtype=np.int64)
+        peaks = np.ones(2, dtype=np.int16)
+        st.batch_step_rotations(
+            3,
+            bk.MBR_KIND_CCZ,
+            np.array([[0]], dtype=np.uint64),
+            np.array([[1]], dtype=np.uint64),
+            ax_x,
+            ax_z,
+            ax_k,
+            ax_e,
+            flip_masks,
+            fx,
+            fz,
+            nodes,
+            peaks,
+            sel_mask=np.array([True, True], dtype=np.bool_),
+        )
+        assert nodes[0] != nodes[1]
+        for s_idx, fx_val in ((0, 0), (1, 1)):
+            vec_ref = st.node_dense(base_nid, "big")
+            for j, m in enumerate(z_masks):
+                k_eff = 2 if (fx_val and (m & 1)) else 0
+                vec_ref = _FallbackOracle.dense_turn_big(vec_ref, n, 0, m, k_eff, int(ax_e[j]))
+            vec_got = st.node_dense(int(nodes[s_idx]), "big")
+            assert _phase_aligned_diff(vec_got, vec_ref) < 1e-12
+
+    # 2. BatchDedupNodeSb spill at k_distinct in {127, 128, 129, 130} (kInlineCap = 128).
+    with bk.BranchStore(8) as st:
+        # Prepare 130 distinct root nodes using distinct single/pair Z-phase rotations on |+^8>.
+        qx = np.array([[1 << q] for q in range(8)], dtype=np.uint64)
+        qz = np.array([[1 << q] for q in range(8)], dtype=np.uint64)
+        qk = np.full(8, 3, dtype=np.uint8)
+        n_plus = st.step_qturns(0, 1, bk.MBR_KIND_CFAULT, 0, qx, qz, qk)
+        distinct_nodes = [
+            st.step_rotations(
+                n_plus,
+                100 + i,
+                bk.MBR_KIND_T,
+                0,
+                np.array([[0]], dtype=np.uint64),
+                np.array([[i + 1]], dtype=np.uint64),
+                np.array([0], dtype=np.uint8),
+                np.array([1], dtype=np.uint8),
+            )
+            for i in range(130)
+        ]
+        assert len(set(distinct_nodes)) == 130
+        tx = np.array([[0]], dtype=np.uint64)
+        tz = np.array([[1]], dtype=np.uint64)
+        tk = np.array([0], dtype=np.uint8)
+        te = np.array([1], dtype=np.uint8)
+        tfm = np.array([1], dtype=np.uint32)
+        for k_dist in (127, 128, 129, 130):
+            # Duplicate each distinct node twice so both insert_new and find_existing hit spill table.
+            nodes_b = np.array(distinct_nodes[:k_dist] * 2, dtype=np.int64)
+            nodes_r = nodes_b.copy()
+            bsz = len(nodes_b)
+            fx_b = np.zeros((bsz, 1), dtype=np.uint64)
+            fz_b = np.zeros((bsz, 1), dtype=np.uint64)
+            peaks_b = np.ones(bsz, dtype=np.int16)
+            peaks_r = peaks_b.copy()
+            st.batch_step_rotations(
+                500 + k_dist, bk.MBR_KIND_T, tx, tz, tx, tz, tk, te, tfm, fx_b, fz_b, nodes_b, peaks_b
+            )
+            _scalar_ref_batch_rotations(
+                st, 500 + k_dist, bk.MBR_KIND_T, tx, tz, tx, tz, tk, te, tfm,
+                fx_b.copy(), fz_b.copy(), nodes_r, peaks_r,
+            )
+            assert np.array_equal(nodes_b, nodes_r) and np.array_equal(peaks_b, peaks_r)
+
+    # 3. BatchShotIdx spill at batch_size in {4095, 4096, 4097} (inline cap = 4096).
+    with bk.BranchStore(2) as st:
+        n1 = st.step_rotations(
+            0, 1, bk.MBR_KIND_T, 0,
+            np.array([[1]], dtype=np.uint64), np.array([[0]], dtype=np.uint64),
+            np.array([0], dtype=np.uint8), np.array([1], dtype=np.uint8),
+        )
+        tx = np.array([[0]], dtype=np.uint64)
+        tz = np.array([[1]], dtype=np.uint64)
+        tk = np.array([0], dtype=np.uint8)
+        te = np.array([1], dtype=np.uint8)
+        tfm = np.array([1], dtype=np.uint32)
+        for bsz in (4095, 4096, 4097):
+            # Alternate between node 0 and node n1 so all_same=False and shot_idx.init(bsz) fires.
+            nodes_b = np.where((np.arange(bsz) & 1) == 0, 0, n1).astype(np.int64)
+            fx_b = (np.arange(bsz, dtype=np.uint64) & 1).reshape(bsz, 1)
+            fz_b = np.zeros((bsz, 1), dtype=np.uint64)
+            peaks_b = np.ones(bsz, dtype=np.int16)
+            st.batch_step_rotations(
+                1000 + bsz, bk.MBR_KIND_T, tx, tz, tx, tz, tk, te, tfm, fx_b, fz_b, nodes_b, peaks_b
+            )
+            # Every even shot matches shot 0; every odd shot matches shot 1.
+            assert np.all(nodes_b[0::2] == nodes_b[0])
+            assert np.all(nodes_b[1::2] == nodes_b[1])
+            assert nodes_b[0] != nodes_b[1]
+
+            # Also exercise BatchShotIdx > 4096 inside batch_step_meas!
+            lm_b = np.zeros(bsz, dtype=np.float64)
+            tm_b = np.zeros(bsz, dtype=np.uint8)
+            u_b = np.full(bsz, 0.25, dtype=np.float64)
+            st.batch_step_meas(
+                2000 + bsz, bk.MBR_KIND_MEAS, np.array([0], np.uint64), np.array([1], np.uint64), 0,
+                u_b, fx_b, fz_b, nodes_b, peaks_b, log_mass=lm_b, out_true_m=tm_b,
+            )
+            assert np.all(nodes_b[0::2] == nodes_b[0])
+            assert np.all(nodes_b[1::2] == nodes_b[1])
+            assert np.all(tm_b[0::2] == tm_b[0])
+            assert np.all(tm_b[1::2] == tm_b[1])
+
+    gc.collect()
+    assert bk.BranchState.live_states() == 0
+    assert bk.BranchStore.live_stores() == 0
