@@ -2738,3 +2738,61 @@ def test_v17_ip6_early_stop_leakage_distribution_agreement() -> None:
     assert z_err < 3.5, f"kept obs err mismatch: {e0}/{k0} vs {e1}/{k1} (z={z_err:.2f})"
     # Early stop records strictly fewer leaks (parked shots stop leaking after det 0)
     assert l1 < l0
+
+
+def test_ip7_lazy_u_warm_zero_do_unitary_and_state_sync(monkeypatch: pytest.MonkeyPatch) -> None:
+    """IP7: Warm branch batches defer U without calling ReferenceCHPTableau.do_unitary, yet sync on read."""
+    from stimside.util.reference_chp import ReferenceCHPTableau
+
+    circ = stim.Circuit("""
+        R 0 1 2 3
+        H 0 1 2 3
+        CX 0 1 2 3
+        DEPOLARIZE2(0.05) 0 1 2 3
+        I[T] 0 2
+        S 1 3
+        CX 1 2
+        I[CCZ] 0 1 2
+        H 0 1 2 3
+        M 0 1
+    """)
+    sim_b = MagicsideSimulator(circ, batch_size=32, seed=1801, _engine="branches", _probe=False)
+    sim_t = MagicsideSimulator(circ, batch_size=32, seed=1801, _engine="terms", _lockstep=True)
+    # Cold batch populates frame trie and event cache.
+    sim_b.run()
+    sim_t.run()
+    assert np.array_equal(sim_b.get_final_measurement_records(), sim_t.get_final_measurement_records())
+    cold_tab = sim_b._get_branch_state(0).tableau
+
+    # Warm batch 1: ZERO ReferenceCHPTableau.do_unitary calls during run(), then _get_branch_state() syncs.
+    calls = [0]
+    orig_do_u = ReferenceCHPTableau.do_unitary
+
+    def _count_u(self, *a, **kw):
+        calls[0] += 1
+        return orig_do_u(self, *a, **kw)
+
+    monkeypatch.setattr(ReferenceCHPTableau, "do_unitary", _count_u)
+    sim_b.clear()
+    sim_t.clear()
+    sim_b.run()
+    sim_t.run()
+    assert calls[0] == 0, f"expected 0 warm do_unitary calls, got {calls[0]}"
+    assert np.array_equal(sim_b.get_final_measurement_records(), sim_t.get_final_measurement_records())
+
+    assert sim_b._get_branch_state(0).tableau == cold_tab
+    assert calls[0] > 0
+
+    # Warm batch 2: ZERO do_unitary calls during run(), then state_vector() syncs and matches term engine.
+    calls[0] = 0
+    sim_b.clear()
+    sim_t.clear()
+    sim_b.run()
+    sim_t.run()
+    assert calls[0] == 0, f"expected 0 warm do_unitary calls on batch 2, got {calls[0]}"
+    for s in (0, 7, 31):
+        psi_b = sim_b.state_vector(s)
+        psi_t = sim_t.state_vector(s)
+        assert abs(abs(np.vdot(psi_t, psi_b)) - 1.0) < 1e-10
+    assert calls[0] > 0
+

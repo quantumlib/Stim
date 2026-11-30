@@ -1426,6 +1426,69 @@ class BranchStore:
         )
         return int(out_fail.value)
 
+    def _call_batch_rotations_ptrs(
+        self, bsz: int, sel_ptr: int, eid: int, kd: int,
+        n_gens: int, gx_ptr: int, gz_ptr: int,
+        n_ax: int, bx_ptr: int, bz_ptr: int, bk_ptr: int, ae_ptr: int, fm_ptr: int,
+        fx_ptr: int, fz_ptr: int, nodes_ptr: int, peaks_ptr: int,
+    ) -> None:
+        h = self._handle
+        if h == 0:
+            raise ValueError("BranchStore is closed")
+        rc = self._lib.mbr_batch_step_rotations(
+            h, bsz, sel_ptr, eid, kd, n_gens, gx_ptr, gz_ptr,
+            n_ax, bx_ptr, bz_ptr, bk_ptr, ae_ptr, fm_ptr,
+            fx_ptr, fz_ptr, nodes_ptr, peaks_ptr,
+        )
+        if rc != 0:
+            _check_rc(rc, "mbr_batch_step_rotations")
+
+    def _call_batch_qturns_ptrs(
+        self, bsz: int, sel_ptr: int, eid: int, kd: int,
+        n_qt: int, bx_ptr: int, bz_ptr: int, bk_ptr: int,
+        fx_ptr: int, fz_ptr: int, nodes_ptr: int, peaks_ptr: int,
+    ) -> None:
+        h = self._handle
+        if h == 0:
+            raise ValueError("BranchStore is closed")
+        rc = self._lib.mbr_batch_step_qturns(
+            h, bsz, sel_ptr, eid, kd, n_qt, bx_ptr, bz_ptr, bk_ptr,
+            fx_ptr, fz_ptr, nodes_ptr, peaks_ptr,
+        )
+        if rc != 0:
+            _check_rc(rc, "mbr_batch_step_qturns")
+
+    def _call_batch_meas_ptrs(
+        self, bsz: int, sel_ptr: int, eid: int, kd: int,
+        mx_ptr: int, mz_ptr: int, mk: int, u_ptr: int,
+        kx_ptr: int, kz_ptr: int, w1_ptr: int, upd_lm: int,
+        fx_ptr: int, fz_ptr: int, nodes_ptr: int, peaks_ptr: int, lm_ptr: int,
+        tm_ptr: int, pc_ptr: int,
+    ) -> None:
+        h = self._handle
+        if h == 0:
+            raise ValueError("BranchStore is closed")
+        rc = self._lib.mbr_batch_step_meas(
+            h, bsz, sel_ptr, eid, kd, mx_ptr, mz_ptr, mk, u_ptr,
+            kx_ptr, kz_ptr, w1_ptr, upd_lm,
+            fx_ptr, fz_ptr, nodes_ptr, peaks_ptr, lm_ptr, tm_ptr, pc_ptr,
+        )
+        if rc != 0:
+            _check_rc(rc, "mbr_batch_step_meas")
+
+    def _call_batch_peek_ptrs(
+        self, bsz: int, eid: int, mx_ptr: int, mz_ptr: int, mk: int,
+        fx_ptr: int, fz_ptr: int, nodes_ptr: int, p1_ptr: int,
+    ) -> None:
+        h = self._handle
+        if h == 0:
+            raise ValueError("BranchStore is closed")
+        rc = self._lib.mbr_batch_step_peek(
+            h, bsz, eid, mx_ptr, mz_ptr, mk, fx_ptr, fz_ptr, nodes_ptr, p1_ptr,
+        )
+        if rc != 0:
+            _check_rc(rc, "mbr_batch_step_peek")
+
     def counters(self) -> dict[str, Any]:
         """Return Section 7 diagnostic counters owned by the native store."""
         h = self._require_open()

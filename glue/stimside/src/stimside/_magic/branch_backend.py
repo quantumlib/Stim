@@ -38,7 +38,19 @@ _T_FLIP_MASKS: NDArray[np.uint32] = np.array([1], dtype=np.uint32)
 _CCZ_EXPS: NDArray[np.uint8] = np.array([1, 1, 1, 7, 7, 7, 1], dtype=np.uint8)
 _T_EXPS: NDArray[np.uint8] = np.array([1], dtype=np.uint8)
 _TDAG_EXPS: NDArray[np.uint8] = np.array([7], dtype=np.uint8)
+_CCZ_FLIP_MASKS_PTR: int = int(_CCZ_FLIP_MASKS.ctypes.data)
+_T_FLIP_MASKS_PTR: int = int(_T_FLIP_MASKS.ctypes.data)
+_CCZ_EXPS_PTR: int = int(_CCZ_EXPS.ctypes.data)
+_T_EXPS_PTR: int = int(_T_EXPS.ctypes.data)
+_TDAG_EXPS_PTR: int = int(_TDAG_EXPS.ctypes.data)
 _RESET_KICK: dict[str, Literal["X", "Z"]] = {"Z": "X", "Y": "X", "X": "Z"}
+
+
+def _bool_contig(arr: NDArray[np.bool_] | None) -> tuple[NDArray[np.bool_] | None, int]:
+    if arr is None:
+        return None, 0
+    c = arr if (type(arr) is np.ndarray and arr.dtype == np.bool_ and arr.flags.c_contiguous) else np.ascontiguousarray(arr, dtype=np.bool_)
+    return c, int(c.ctypes.data)
 
 _CUMULATIVE_SCALAR_KEYS: tuple[str, ...] = (
     "store_clears",
@@ -254,6 +266,24 @@ class _SharedBranchStore:
                 self.frame_trie[edge] = nxt
                 self._py_bytes += _FRAME_TRIE_ENTRY_BYTES
             return nxt
+
+    def advance_frame_unitaries(
+        self, frame_id: int, canon: str, grps: Sequence[tuple[int, ...]]
+    ) -> int:
+        fid = frame_id
+        with self.lock:
+            self._check_not_poisoned()
+            trie = self.frame_trie
+            for g in grps:
+                edge = (fid, ("U", canon, g))
+                nxt = trie.get(edge)
+                if nxt is None:
+                    nxt = self._next_frame_id
+                    self._next_frame_id += 1
+                    trie[edge] = nxt
+                    self._py_bytes += _FRAME_TRIE_ENTRY_BYTES
+                fid = nxt
+            return fid
 
     def get_or_compile_event(self, event_key: Any, compile_fn: Callable[[], Any]) -> tuple[int, Any]:
         with self.lock:
@@ -557,6 +587,18 @@ class _SharedBranchStore:
             finally:
                 self._busy, self._busy_tid = prev_busy, prev_tid
 
+    def _call_native_ptrs(self, method_name: str, *args: Any) -> Any:
+        with self.lock:
+            self._check_not_poisoned()
+            prev_busy, prev_tid = self._busy, self._busy_tid
+            self._busy, self._busy_tid = True, threading.get_ident()
+            try:
+                return getattr(self.native, method_name)(*args)
+            except bk.BranchBudgetError as exc:
+                raise QueryBudgetExceededError(str(exc)) from exc
+            finally:
+                self._busy, self._busy_tid = prev_busy, prev_tid
+
     def counters(self) -> dict[str, Any]:
         with self.lock:
             return self.counters_unlocked()
@@ -665,12 +707,18 @@ class BranchBatch:
         self.batch_size = int(batch_size)
         self.store = store
         self.U = ReferenceCHPTableau(self.n_qubits)
+        self._pending_u: list[tuple[Any, ...]] = []
         self.frame_id: int = 0
         self.fx = np.zeros((self.batch_size, self.nw), dtype=np.uint64)
         self.fz = np.zeros((self.batch_size, self.nw), dtype=np.uint64)
         self.node = np.zeros(self.batch_size, dtype=np.int64)
         self.log_mass = np.zeros(self.batch_size, dtype=np.float64)
         self.peak = np.ones(self.batch_size, dtype=np.int16)
+        self._fx_ptr: int = int(self.fx.ctypes.data)
+        self._fz_ptr: int = int(self.fz.ctypes.data)
+        self._node_ptr: int = int(self.node.ctypes.data)
+        self._lm_ptr: int = int(self.log_mass.ctypes.data)
+        self._peak_ptr: int = int(self.peak.ctypes.data)
         self.faults_realized: dict[str, int] = empty_faults_realized()
         self.trace: BranchDebugTrace | None = BranchDebugTrace(self.batch_size) if record_trace else None
         self.alive: NDArray[np.bool_] | None = None
@@ -683,16 +731,66 @@ class BranchBatch:
         new.batch_size = self.batch_size
         new.store = self.store
         new.U = self.U.copy()
+        new._pending_u = list(self._pending_u)
         new.frame_id = self.frame_id
         new.fx = self.fx.copy()
         new.fz = self.fz.copy()
         new.node = self.node.copy()
         new.log_mass = self.log_mass.copy()
         new.peak = self.peak.copy()
+        new._fx_ptr = int(new.fx.ctypes.data)
+        new._fz_ptr = int(new.fz.ctypes.data)
+        new._node_ptr = int(new.node.ctypes.data)
+        new._lm_ptr = int(new.log_mass.ctypes.data)
+        new._peak_ptr = int(new.peak.ctypes.data)
         new.faults_realized = dict(self.faults_realized)
         new.trace = None
         new.alive = None if self.alive is None else self.alive.copy()
         return new
+
+    def _sync_U(self) -> None:
+        """Materialize deferred left Clifford/SPP updates into `self.U` (called only on cache miss)."""
+        if not self._pending_u:
+            return
+        U = self.U
+        for item in self._pending_u:
+            k = item[0]
+            if k == "U":
+                U.do_unitary(item[1], item[2])
+            elif k == "US":
+                canon = item[1]
+                for g in item[2]:
+                    U.do_unitary(canon, g)
+            elif k == "SPP":
+                U.do_spp(item[1], negate=item[2], dag=item[3])
+            else:  # "BLK"
+                for step in item[1]:
+                    if step[0] == "U":
+                        canon, grps = step[1], step[2]
+                        for g in grps:
+                            U.do_unitary(canon, g)
+                    else:
+                        grps, dag = step[1], step[2]
+                        for terms_t, inv in grps:
+                            U.do_spp(terms_t, negate=inv, dag=dag)
+        self._pending_u.clear()
+
+    def _u_row(
+        self, q: int
+    ) -> tuple[NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint64]]:
+        if not self._pending_u:
+            U = self.U
+            return U.x2x[q], U.x2z[q], U.z2x[q], U.z2z[q]
+
+        def _compile_row() -> tuple[
+            NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint64]
+        ]:
+            self._sync_U()
+            U = self.U
+            return U.x2x[q].copy(), U.x2z[q].copy(), U.z2x[q].copy(), U.z2z[q].copy()
+
+        _, row = self.store.get_or_compile_event((self.frame_id, "U_ROW", q), _compile_row)
+        return row
 
     # ------------------------------------------------------------------
     # Internal event compilation
@@ -710,7 +808,12 @@ class BranchBatch:
         NDArray[np.uint64],
         NDArray[np.uint64],
         NDArray[np.uint8],
+        int,
+        int,
+        int,
+        int,
     ]:
+        self._sync_U()
         fac = compile_clifford_factors(self.U, canon, grp)
         if fac.p0 is not None and (words_any_nonzero(fac.p0.a_words) or words_any_nonzero(fac.p0.b_words)):
             p0_x: NDArray[np.uint64] | None = fac.p0.a_words
@@ -728,7 +831,10 @@ class BranchBatch:
             base_x[j] = ax.a_words
             base_z[j] = ax.b_words
             base_k[j] = (int(ax.kappa) + flip) & 3
-        return p0_x, p0_z, base_x, base_z, base_k
+        return (
+            p0_x, p0_z, base_x, base_z, base_k,
+            k, int(base_x.ctypes.data), int(base_z.ctypes.data), int(base_k.ctypes.data),
+        )
 
     # ------------------------------------------------------------------
     # Unitary Cliffords, SPP, Skips, Clifford Faults
@@ -743,12 +849,12 @@ class BranchBatch:
         pre_fid = self.frame_id
         skip_mask: NDArray[np.bool_] | None = None
         if mask is not None:
-            m_bool = np.asarray(mask, dtype=np.bool_)
+            m_bool = mask if (type(mask) is np.ndarray and mask.dtype == np.bool_) else np.asarray(mask, dtype=np.bool_)
             if self.alive is not None:
                 sm_c = (~m_bool) & self.alive
-                if bool(np.any(sm_c)):
+                if sm_c.any():
                     skip_mask = sm_c
-            elif not bool(np.all(m_bool)):
+            elif not m_bool.all():
                 skip_mask = ~m_bool
 
         if skip_mask is not None:
@@ -758,18 +864,46 @@ class BranchBatch:
                 (pre_fid, "SKIP", canon, grp),
                 lambda: self._compile_qturn_event(canon, grp, inverse=True),
             )
-            p0_x, p0_z, base_x, base_z, base_k = payload
-            if base_k.shape[0] > 0:
-                self.store.batch_step_qturns(
-                    eid, bk.MBR_KIND_SKIP, base_x, base_z, base_k,
-                    self.fx, self.fz, self.node, self.peak, sel_mask=skip_mask,
+            p0_x, p0_z, _bx, _bz, _bk, n_qt, bx_p, bz_p, bk_p = payload
+            if n_qt > 0:
+                sm_k, sm_p = _bool_contig(skip_mask)
+                self.store._call_native_ptrs(
+                    "_call_batch_qturns_ptrs",
+                    self.batch_size, sm_p, eid, bk.MBR_KIND_SKIP,
+                    n_qt, bx_p, bz_p, bk_p,
+                    self._fx_ptr, self._fz_ptr, self._node_ptr, self._peak_ptr,
                 )
+                del sm_k
             if p0_x is not None and p0_z is not None:
                 self.fx[skip_mask] ^= p0_x
                 self.fz[skip_mask] ^= p0_z
 
-        self.U.do_unitary(canon, grp)
+        self._pending_u.append(("U", canon, grp))
         self.frame_id = self.store.advance_frame(pre_fid, ("U", canon, grp))
+
+    def apply_unitary_groups(
+        self,
+        canon: str,
+        grps: Sequence[tuple[int, ...]],
+        mask_mat: NDArray[np.bool_] | None = None,
+    ) -> None:
+        """Apply all groups of a plain unitary instruction, amortizing frame-trie lock on fast path."""
+        if not grps:
+            return
+        if mask_mat is None or (
+            type(mask_mat) is np.ndarray and mask_mat.dtype == np.bool_ and bool(mask_mat.all())
+        ):
+            self._pending_u.append(("US", canon, grps))
+            self.frame_id = self.store.advance_frame_unitaries(self.frame_id, canon, grps)
+            return
+        alive = self.alive
+        for g_idx, grp in enumerate(grps):
+            row = mask_mat[g_idx]
+            if alive is None and row.all():
+                self._pending_u.append(("U", canon, grp))
+                self.frame_id = self.store.advance_frame(self.frame_id, ("U", canon, grp))
+            else:
+                self.apply_unitary_group(canon, grp, row)
 
     def apply_spp_group(
         self,
@@ -784,38 +918,42 @@ class BranchBatch:
         pre_fid = self.frame_id
         skip_mask: NDArray[np.bool_] | None = None
         if mask is not None:
-            m_bool = np.asarray(mask, dtype=np.bool_)
+            m_bool = mask if (type(mask) is np.ndarray and mask.dtype == np.bool_) else np.asarray(mask, dtype=np.bool_)
             if self.alive is not None:
                 sm_c = (~m_bool) & self.alive
-                if bool(np.any(sm_c)):
+                if sm_c.any():
                     skip_mask = sm_c
-            elif not bool(np.all(m_bool)):
+            elif not m_bool.all():
                 skip_mask = ~m_bool
 
         if skip_mask is not None:
             n_skip = int(np.count_nonzero(skip_mask))
             self.faults_realized["skipped_gates"] += n_skip
-            def _compile_skip_spp() -> tuple[NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint8]] | None:
+            def _compile_skip_spp() -> tuple[NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint8], int, int, int] | None:
+                self._sync_U()
                 ax = compile_pauli_product(self.U, terms_t, negate=neg_b ^ dag_b)
                 if not (words_any_nonzero(ax.a_words) or words_any_nonzero(ax.b_words)):
                     return None
-                return (
-                    np.ascontiguousarray(ax.a_words.reshape(1, self.nw)),
-                    np.ascontiguousarray(ax.b_words.reshape(1, self.nw)),
-                    np.array([int(ax.kappa) & 3], dtype=np.uint8),
-                )
+                bx = np.ascontiguousarray(ax.a_words.reshape(1, self.nw))
+                bz = np.ascontiguousarray(ax.b_words.reshape(1, self.nw))
+                bk_a = np.array([int(ax.kappa) & 3], dtype=np.uint8)
+                return bx, bz, bk_a, int(bx.ctypes.data), int(bz.ctypes.data), int(bk_a.ctypes.data)
             eid, payload = self.store.get_or_compile_event(
                 (pre_fid, "SKIP_SPP", terms_t, neg_b, dag_b),
                 _compile_skip_spp,
             )
             if payload is not None:
-                base_x, base_z, base_k = payload
-                self.store.batch_step_qturns(
-                    eid, bk.MBR_KIND_SKIP, base_x, base_z, base_k,
-                    self.fx, self.fz, self.node, self.peak, sel_mask=skip_mask,
+                _bx, _bz, _bk, bx_p, bz_p, bk_p = payload
+                sm_k, sm_p = _bool_contig(skip_mask)
+                self.store._call_native_ptrs(
+                    "_call_batch_qturns_ptrs",
+                    self.batch_size, sm_p, eid, bk.MBR_KIND_SKIP,
+                    1, bx_p, bz_p, bk_p,
+                    self._fx_ptr, self._fz_ptr, self._node_ptr, self._peak_ptr,
                 )
+                del sm_k
 
-        self.U.do_spp(terms_t, negate=neg_b, dag=dag_b)
+        self._pending_u.append(("SPP", terms_t, neg_b, dag_b))
         self.frame_id = self.store.advance_frame(pre_fid, ("SPP", terms_t, neg_b, dag_b))
 
     def apply_clifford_fault(
@@ -827,24 +965,28 @@ class BranchBatch:
         m_bool = np.asarray(mask, dtype=np.bool_)
         if self.alive is not None:
             m_bool = m_bool & self.alive
-        if not bool(np.any(m_bool)):
+        if not bool(m_bool.any()):
             return
         grp = tuple(int(q) for q in targets)
         eid, payload = self.store.get_or_compile_event(
             (self.frame_id, "CFAULT", gate_name, grp),
             lambda: self._compile_qturn_event(gate_name, grp, inverse=False),
         )
-        p0_x, p0_z, base_x, base_z, base_k = payload
+        p0_x, p0_z, _bx, _bz, _bk, n_qt, bx_p, bz_p, bk_p = payload
         # CFAULT contract: apply F ^= p0 BEFORE computing quarter-turn sign_bits.
         if p0_x is not None and p0_z is not None:
             self.fx[m_bool] ^= p0_x
             self.fz[m_bool] ^= p0_z
-        if base_k.shape[0] == 0:
+        if n_qt == 0:
             return
-        self.store.batch_step_qturns(
-            eid, bk.MBR_KIND_CFAULT, base_x, base_z, base_k,
-            self.fx, self.fz, self.node, self.peak, sel_mask=m_bool,
+        mb_k, mb_p = _bool_contig(m_bool)
+        self.store._call_native_ptrs(
+            "_call_batch_qturns_ptrs",
+            self.batch_size, mb_p, eid, bk.MBR_KIND_CFAULT,
+            n_qt, bx_p, bz_p, bk_p,
+            self._fx_ptr, self._fz_ptr, self._node_ptr, self._peak_ptr,
         )
+        del mb_k
 
     # ------------------------------------------------------------------
     # Pauli Frame Updates (Faults & Feedback)
@@ -859,15 +1001,16 @@ class BranchBatch:
             return
         if is_fault:
             self.faults_realized["pauli_faults"] += n_act
+        x2x_q, x2z_q, z2x_q, z2z_q = self._u_row(q)
         if pauli == "X":
-            self.fx[m_bool] ^= self.U.x2x[q]
-            self.fz[m_bool] ^= self.U.x2z[q]
+            self.fx[m_bool] ^= x2x_q
+            self.fz[m_bool] ^= x2z_q
         elif pauli == "Z":
-            self.fx[m_bool] ^= self.U.z2x[q]
-            self.fz[m_bool] ^= self.U.z2z[q]
+            self.fx[m_bool] ^= z2x_q
+            self.fz[m_bool] ^= z2z_q
         else:
-            self.fx[m_bool] ^= self.U.x2x[q] ^ self.U.z2x[q]
-            self.fz[m_bool] ^= self.U.x2z[q] ^ self.U.z2z[q]
+            self.fx[m_bool] ^= x2x_q ^ z2x_q
+            self.fz[m_bool] ^= x2z_q ^ z2z_q
 
     def apply_pauli_mask(self, pauli: Literal["X", "Y", "Z"], mask: NDArray[np.bool_], *, is_fault: bool = True) -> None:
         m_s = np.asarray(mask[: self.n_qubits], dtype=np.bool_)
@@ -891,13 +1034,15 @@ class BranchBatch:
         for q_np in np.flatnonzero(np.any(xm_s, axis=1)):
             q = int(q_np)
             sel = xm_s[q]
-            self.fx[sel] ^= self.U.x2x[q]
-            self.fz[sel] ^= self.U.x2z[q]
+            x2x_q, x2z_q, _, _ = self._u_row(q)
+            self.fx[sel] ^= x2x_q
+            self.fz[sel] ^= x2z_q
         for q_np in np.flatnonzero(np.any(zm_s, axis=1)):
             q = int(q_np)
             sel = zm_s[q]
-            self.fx[sel] ^= self.U.z2x[q]
-            self.fz[sel] ^= self.U.z2z[q]
+            _, _, z2x_q, z2z_q = self._u_row(q)
+            self.fx[sel] ^= z2x_q
+            self.fz[sel] ^= z2z_q
 
     def apply_pauli_words_masked(
         self,
@@ -929,6 +1074,7 @@ class BranchBatch:
             return
         if is_fault:
             self.faults_realized["pauli_faults"] += int(shots.size)
+        self._sync_U()
         U = self.U
         if do_x and do_z:
             np.bitwise_xor.at(self.fx, shots, U.x2x[qubits] ^ U.z2x[qubits])
@@ -954,6 +1100,7 @@ class BranchBatch:
             return
         if is_fault:
             self.faults_realized["pauli_faults"] += int(shots.size)
+        self._sync_U()
         U = self.U
         if bool(x_bits.any()):
             qs_x = qubits[x_bits]
@@ -985,6 +1132,7 @@ class BranchBatch:
             self.faults_realized["pauli_faults"] += (
                 int(np.count_nonzero(x0 | z0)) + int(np.count_nonzero(x1 | z1))
             )
+        self._sync_U()
         U = self.U
         if bool(x0.any()):
             np.bitwise_xor.at(self.fx, shots[x0], U.x2x[q0s[x0]])
@@ -1013,7 +1161,7 @@ class BranchBatch:
         if alive is not None and not bool(alive.any()):
             return
         if tag in ("T", "T_DAG"):
-            exps = _T_EXPS if tag == "T" else _TDAG_EXPS
+            exps_ptr = _T_EXPS_PTR if tag == "T" else _TDAG_EXPS_PTR
             m_arr = None if mask is None else np.asarray(mask, dtype=np.bool_)
             for g_idx, q_raw in enumerate(targets):
                 q = int(q_raw)
@@ -1029,18 +1177,25 @@ class BranchBatch:
                         sel = row
                 elif alive is not None:
                     sel = alive
-                def _compile_t(qq: int = q) -> tuple[NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint8]]:
+                def _compile_t(qq: int = q) -> tuple[NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint8], int, int, int]:
+                    self._sync_U()
                     ax = compile_pauli_product(self.U, [(qq, "Z")])
-                    return (
-                        np.ascontiguousarray(ax.a_words.reshape(1, self.nw)),
-                        np.ascontiguousarray(ax.b_words.reshape(1, self.nw)),
-                        np.array([int(ax.kappa) & 3], dtype=np.uint8),
-                    )
-                eid, (ax_x, ax_z, base_k) = self.store.get_or_compile_event((self.frame_id, tag, q), _compile_t)
-                self.store.batch_step_rotations(
-                    eid, bk.MBR_KIND_T, ax_x, ax_z, ax_x, ax_z, base_k, exps, _T_FLIP_MASKS,
-                    self.fx, self.fz, self.node, self.peak, sel_mask=sel,
+                    ax_x = np.ascontiguousarray(ax.a_words.reshape(1, self.nw))
+                    ax_z = np.ascontiguousarray(ax.b_words.reshape(1, self.nw))
+                    bk_a = np.array([int(ax.kappa) & 3], dtype=np.uint8)
+                    return ax_x, ax_z, bk_a, int(ax_x.ctypes.data), int(ax_z.ctypes.data), int(bk_a.ctypes.data)
+                eid, (_ax_x, _ax_z, _bk, ax_xp, ax_zp, bk_p) = self.store.get_or_compile_event(
+                    (self.frame_id, tag, q), _compile_t
                 )
+                sel_k, sel_p = _bool_contig(sel)
+                self.store._call_native_ptrs(
+                    "_call_batch_rotations_ptrs",
+                    self.batch_size, sel_p, eid, bk.MBR_KIND_T,
+                    1, ax_xp, ax_zp,
+                    1, ax_xp, ax_zp, bk_p, exps_ptr, _T_FLIP_MASKS_PTR,
+                    self._fx_ptr, self._fz_ptr, self._node_ptr, self._peak_ptr,
+                )
+                del sel_k
             return
 
         if tag != "CCZ":
@@ -1070,8 +1225,10 @@ class BranchBatch:
             elif alive is not None:
                 sel = alive
             def _compile_ccz(qa: int = a, qb: int = b, qc: int = c) -> tuple[
-                NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint8]
+                NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint8],
+                int, int, int, int, int,
             ]:
+                self._sync_U()
                 za = compile_pauli_product(self.U, [(qa, "Z")])
                 zb = compile_pauli_product(self.U, [(qb, "Z")])
                 zc = compile_pauli_product(self.U, [(qc, "Z")])
@@ -1091,15 +1248,24 @@ class BranchBatch:
                 base_x[4], base_z[4], base_k[4] = ac_x, ac_z, ac_k & 3
                 base_x[5], base_z[5], base_k[5] = bc_x, bc_z, bc_k & 3
                 base_x[6], base_z[6], base_k[6] = abc_x, abc_z, abc_k & 3
-                return gen_x, gen_z, base_x, base_z, base_k
+                return (
+                    gen_x, gen_z, base_x, base_z, base_k,
+                    int(gen_x.ctypes.data), int(gen_z.ctypes.data),
+                    int(base_x.ctypes.data), int(base_z.ctypes.data), int(base_k.ctypes.data),
+                )
 
-            eid, (gen_x, gen_z, base_x, base_z, base_k) = self.store.get_or_compile_event(
+            eid, (_gx, _gz, _bx, _bz, _bk, gx_p, gz_p, bx_p, bz_p, bk_p) = self.store.get_or_compile_event(
                 (self.frame_id, "CCZ", a, b, c), _compile_ccz
             )
-            self.store.batch_step_rotations(
-                eid, bk.MBR_KIND_CCZ, gen_x, gen_z, base_x, base_z, base_k, _CCZ_EXPS, _CCZ_FLIP_MASKS,
-                self.fx, self.fz, self.node, self.peak, sel_mask=sel,
+            sel_k, sel_p = _bool_contig(sel)
+            self.store._call_native_ptrs(
+                "_call_batch_rotations_ptrs",
+                self.batch_size, sel_p, eid, bk.MBR_KIND_CCZ,
+                3, gx_p, gz_p,
+                7, bx_p, bz_p, bk_p, _CCZ_EXPS_PTR, _CCZ_FLIP_MASKS_PTR,
+                self._fx_ptr, self._fz_ptr, self._node_ptr, self._peak_ptr,
             )
+            del sel_k
 
     # ------------------------------------------------------------------
     # Measurements, Resets, Peek, Postselect, Unmatched Noisy Reset
@@ -1122,40 +1288,55 @@ class BranchBatch:
             assert reset_qubit is not None and reset_basis is not None
             q = int(reset_qubit)
             kick_p = _RESET_KICK[reset_basis]
-            def _compile_reset() -> tuple[NDArray[np.uint64], NDArray[np.uint64], int, NDArray[np.uint64], NDArray[np.uint64]]:
+            def _compile_reset() -> tuple[
+                NDArray[np.uint64], NDArray[np.uint64], int, NDArray[np.uint64], NDArray[np.uint64],
+                int, int, int, int,
+            ]:
+                self._sync_U()
                 obs = compile_pauli_product(self.U, [(q, reset_basis)])
                 kick = compile_pauli_product(self.U, [(q, kick_p)])
-                return obs.a_words, obs.b_words, int(obs.kappa) & 3, kick.a_words, kick.b_words
-            eid, (mx, mz, mk, kx, kz) = self.store.get_or_compile_event(
+                return (
+                    obs.a_words, obs.b_words, int(obs.kappa) & 3, kick.a_words, kick.b_words,
+                    int(obs.a_words.ctypes.data), int(obs.b_words.ctypes.data),
+                    int(kick.a_words.ctypes.data), int(kick.b_words.ctypes.data),
+                )
+            eid, (_mx, _mz, mk, _kx, _kz, mx_p, mz_p, kx_p, kz_p) = self.store.get_or_compile_event(
                 (self.frame_id, "RESET", q, reset_basis), _compile_reset
             )
         else:
-            terms_t = tuple((int(q), p) for q, p in terms)
+            terms_t = terms if type(terms) is tuple else tuple((int(q), p) for q, p in terms)
             neg_b = bool(negate)
-            def _compile_meas() -> tuple[NDArray[np.uint64], NDArray[np.uint64], int]:
+            def _compile_meas() -> tuple[NDArray[np.uint64], NDArray[np.uint64], int, int, int]:
+                self._sync_U()
                 obs = compile_pauli_product(self.U, terms_t, negate=neg_b)
-                return obs.a_words, obs.b_words, int(obs.kappa) & 3
-            eid, (mx, mz, mk) = self.store.get_or_compile_event(
+                return (
+                    obs.a_words, obs.b_words, int(obs.kappa) & 3,
+                    int(obs.a_words.ctypes.data), int(obs.b_words.ctypes.data),
+                )
+            eid, (_mx, _mz, mk, mx_p, mz_p) = self.store.get_or_compile_event(
                 (self.frame_id, "MEAS", terms_t, neg_b), _compile_meas
             )
-            kx = kz = None
+            kx_p = kz_p = 0
 
         true_m = np.zeros(self.batch_size, dtype=np.bool_)
-        if self.alive is not None and not bool(self.alive.any()):
+        alive = self.alive
+        if alive is not None and not bool(alive.any()):
             if self.trace is not None:
                 self.trace.record_meas_or_reset(
                     meas_index, is_reset, true_m, np.ones(self.batch_size, dtype=np.float64)
                 )
             return true_m
         p_chosen = np.ones(self.batch_size, dtype=np.float64) if self.trace is not None else None
-        self.store.batch_step_meas(
-            eid, bk.MBR_KIND_MEAS, mx, mz, mk, u,
-            self.fx, self.fz, self.node, self.peak,
-            log_mass=self.log_mass, update_log_mass=True,
-            sel_mask=self.alive,
-            kick_x=kx, kick_z=kz,
-            out_true_m=true_m, out_p_chosen=p_chosen,
+        sel_k, sel_p = _bool_contig(alive)
+        self.store._call_native_ptrs(
+            "_call_batch_meas_ptrs",
+            self.batch_size, sel_p, eid, bk.MBR_KIND_MEAS,
+            mx_p, mz_p, mk, int(u.ctypes.data),
+            kx_p, kz_p, 0, 1,
+            self._fx_ptr, self._fz_ptr, self._node_ptr, self._peak_ptr, self._lm_ptr,
+            int(true_m.ctypes.data), 0 if p_chosen is None else int(p_chosen.ctypes.data),
         )
+        del sel_k
         if self.trace is not None:
             assert p_chosen is not None
             self.trace.record_meas_or_reset(meas_index, is_reset, true_m, p_chosen)
@@ -1179,18 +1360,33 @@ class BranchBatch:
             fz_a = np.ascontiguousarray(self.fz[alive_idx])
             node_a = np.ascontiguousarray(self.node[alive_idx])
             tmp = np.empty(alive_idx.size, dtype=np.float64)
+            fx_ap, fz_ap, node_ap, tmp_p = (
+                int(fx_a.ctypes.data), int(fz_a.ctypes.data), int(node_a.ctypes.data), int(tmp.ctypes.data)
+            )
+            n_al = int(alive_idx.size)
         for row_i, q in enumerate(t_list):
-            def _compile_peek(qq: int = q) -> tuple[NDArray[np.uint64], NDArray[np.uint64], int]:
+            def _compile_peek(qq: int = q) -> tuple[NDArray[np.uint64], NDArray[np.uint64], int, int, int]:
+                self._sync_U()
                 obs = compile_pauli_product(self.U, [(qq, pauli)])
-                return obs.a_words, obs.b_words, int(obs.kappa) & 3
-            eid, (mx, mz, mk) = self.store.get_or_compile_event(
+                return (
+                    obs.a_words, obs.b_words, int(obs.kappa) & 3,
+                    int(obs.a_words.ctypes.data), int(obs.b_words.ctypes.data),
+                )
+            eid, (_mx, _mz, mk, mx_p, mz_p) = self.store.get_or_compile_event(
                 (self.frame_id, "PEEK", q, pauli), _compile_peek
             )
             if alive_idx is not None:
-                self.store.batch_step_peek(eid, mx, mz, mk, fx_a, fz_a, node_a, tmp)
+                self.store._call_native_ptrs(
+                    "_call_batch_peek_ptrs", n_al, eid, mx_p, mz_p, mk, fx_ap, fz_ap, node_ap, tmp_p
+                )
                 out[row_i, alive_idx] = tmp
             else:
-                self.store.batch_step_peek(eid, mx, mz, mk, self.fx, self.fz, self.node, out[row_i])
+                row_out = out[row_i]
+                self.store._call_native_ptrs(
+                    "_call_batch_peek_ptrs",
+                    self.batch_size, eid, mx_p, mz_p, mk,
+                    self._fx_ptr, self._fz_ptr, self._node_ptr, int(row_out.ctypes.data),
+                )
         return out
 
     def postselect_pauli_batch(
@@ -1224,6 +1420,7 @@ class BranchBatch:
             des_u8 = des_arr
 
         def _compile_post() -> tuple[NDArray[np.uint64], NDArray[np.uint64], int]:
+            self._sync_U()
             obs = compile_pauli_product(self.U, [(q_int, pauli)])
             return obs.a_words, obs.b_words, int(obs.kappa) & 3
         eid, (mx, mz, mk) = self.store.get_or_compile_event(
@@ -1263,26 +1460,34 @@ class BranchBatch:
         kick_p = _RESET_KICK[pauli]
         for q in qs:
             comb_q = np.ascontiguousarray(comb[q], dtype=np.bool_)
-            if not bool(np.any(comb_q)):
+            if not bool(comb_q.any()):
                 continue
             # F5 determinism: draw exact 1 uniform per shot of batch.
             u_all = rng.random(self.batch_size)
             def _compile_ureset(qq: int = q) -> tuple[
-                NDArray[np.uint64], NDArray[np.uint64], int, NDArray[np.uint64], NDArray[np.uint64]
+                NDArray[np.uint64], NDArray[np.uint64], int, NDArray[np.uint64], NDArray[np.uint64],
+                int, int, int, int,
             ]:
+                self._sync_U()
                 obs = compile_pauli_product(self.U, [(qq, pauli)])
                 kick = compile_pauli_product(self.U, [(qq, kick_p)])
-                return obs.a_words, obs.b_words, int(obs.kappa) & 3, kick.a_words, kick.b_words
-            eid, (mx, mz, mk, kx, kz) = self.store.get_or_compile_event(
+                return (
+                    obs.a_words, obs.b_words, int(obs.kappa) & 3, kick.a_words, kick.b_words,
+                    int(obs.a_words.ctypes.data), int(obs.b_words.ctypes.data),
+                    int(kick.a_words.ctypes.data), int(kick.b_words.ctypes.data),
+                )
+            eid, (_mx, _mz, mk, _kx, _kz, mx_p, mz_p, kx_p, kz_p) = self.store.get_or_compile_event(
                 (self.frame_id, "URESET", q, pauli), _compile_ureset
             )
             want_one_q = np.ascontiguousarray(one_b[q], dtype=np.bool_)
             # Trace-preserving channel: log_mass stays UNCHANGED.
-            self.store.batch_step_meas(
-                eid, bk.MBR_KIND_URESET, mx, mz, mk, u_all,
-                self.fx, self.fz, self.node, self.peak,
-                update_log_mass=False, sel_mask=comb_q,
-                kick_x=kx, kick_z=kz, want_one_mask=want_one_q,
+            self.store._call_native_ptrs(
+                "_call_batch_meas_ptrs",
+                self.batch_size, int(comb_q.ctypes.data), eid, bk.MBR_KIND_URESET,
+                mx_p, mz_p, mk, int(u_all.ctypes.data),
+                kx_p, kz_p, int(want_one_q.ctypes.data), 0,
+                self._fx_ptr, self._fz_ptr, self._node_ptr, self._peak_ptr, 0,
+                0, 0,
             )
 
     # ------------------------------------------------------------------
@@ -1298,6 +1503,7 @@ class BranchBatch:
     ) -> NDArray[np.complex128]:
         if self.n_qubits > 26:
             raise ValueError(f"state_vector requires num_qubits <= 26, got {self.n_qubits}")
+        self._sync_U()
         s = int(shot)
         nid = int(self.node[s])
         psi = self.store.node_dense(nid, endian="little")
@@ -1319,6 +1525,7 @@ class BranchBatch:
         return math.exp(float(self.log_mass[int(shot)]))
 
     def branch_state(self, shot: int) -> BranchStateSnapshot:
+        self._sync_U()
         s = int(shot)
         nid = int(self.node[s])
         with self.store.lock:

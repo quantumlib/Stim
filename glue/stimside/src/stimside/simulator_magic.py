@@ -160,6 +160,59 @@ def _pauli_noise_table(cname: str, args: tuple[float, ...]) -> NDArray[np.float6
     return np.array(edges, dtype=np.float64)
 
 
+@functools.lru_cache(maxsize=2048)
+def _validate_magic_op_cached(op: stim.CircuitInstruction) -> tuple[int, ...]:
+    return tuple(validate_magic_op(op))
+
+
+@functools.lru_cache(maxsize=2048)
+def _parse_plain_unitary_op(
+    op: stim.CircuitInstruction, name: str
+) -> tuple[str, int, tuple[tuple[int, ...], ...]] | None:
+    canon, arity = canonical_clifford_gate_name_and_arity(name)
+    raw = op.targets_copy()
+    if arity == 2 and any(t.qubit_value is None for t in raw):
+        return None
+    qs = [int(t.qubit_value) for t in raw]
+    grps = tuple(tuple(qs[off : off + arity]) for off in range(0, len(qs), arity))
+    return canon, arity, grps
+
+
+@functools.lru_cache(maxsize=2048)
+def _parse_meas_reset_op(
+    op: stim.CircuitInstruction,
+    cname: str,
+    is_reset: bool,
+    produces_measurements: bool,
+    n_qubits: int,
+) -> tuple[float, tuple[tuple[frozenset[int], Any, bool, bool], ...]]:
+    args, raw = op.gate_args_copy(), op.targets_copy()
+    p_err = float(args[0]) if (produces_measurements and args) else 0.0
+    if not (math.isfinite(p_err) and 0.0 <= p_err <= 1.0):
+        raise ValueError(f"Invalid measurement flip probability {p_err!r}")
+    specs: list[tuple[frozenset[int], Any, bool, bool]] = []
+    if cname == "MPP":
+        for grp, inv in split_pauli_product_targets(op):
+            red, neg = reduce_hermitian_pauli_product(n_qubits, grp)
+            specs.append((frozenset(q for q, _ in red), tuple(red), inv, neg))
+    elif cname in ("MXX", "MYY", "MZZ"):
+        pch = cname[-1]
+        for a, b_t in zip(raw[::2], raw[1::2]):
+            q0, q1 = int(a.qubit_value), int(b_t.qubit_value)
+            specs.append((
+                frozenset((q0, q1)),
+                () if q0 == q1 else ((q0, pch), (q1, pch)),
+                bool(a.is_inverted_result_target) ^ bool(b_t.is_inverted_result_target),
+                False,
+            ))
+    else:
+        basis: Literal["X", "Y", "Z"] = "X" if "X" in cname else ("Y" if "Y" in cname else "Z")
+        for gt in raw:
+            q, inv = int(gt.qubit_value), bool(gt.is_inverted_result_target)
+            specs.append((frozenset((q,)), (q, basis) if is_reset else ((q, basis),), inv, False))
+    return p_err, tuple(specs)
+
+
 def _freeze_value(val: Any) -> None:
     if isinstance(val, np.ndarray):
         val.flags.writeable = False
@@ -1119,6 +1172,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             def _compile_block() -> tuple[NDArray[np.uint64], NDArray[np.uint64], int]:
                 nonlocal compiled_here
                 compiled_here = True
+                bb._sync_U()
                 px, pz = compile_block_pulled_back(bb.U, bb.nw, block)
                 fid = entry_fid
                 for step in block.unit_steps:
@@ -1135,17 +1189,8 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             _, (out_px, out_pz, end_fid) = bb.store.get_or_compile_event(
                 (entry_fid, "NOISE_BLOCK", mode, block.block_id), _compile_block
             )
-            if not compiled_here:
-                U = bb.U
-                for step in block.unit_steps:
-                    if step[0] == "U":
-                        canon, grps = step[1], step[2]
-                        for g in grps:
-                            U.do_unitary(canon, g)
-                    else:
-                        grps, dag = step[1], step[2]
-                        for terms_t, inv in grps:
-                            U.do_spp(terms_t, negate=inv, dag=dag)
+            if not compiled_here and block.unit_steps:
+                bb._pending_u.append(("BLK", block.unit_steps))
             bb.frame_id = end_fid
             if hit_shots.size:
                 np.bitwise_xor.at(bb.fx, hit_shots, out_px[hit_outs])
@@ -2432,7 +2477,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
     def _emit_magic_op(
         self, op: stim.CircuitInstruction, qs: Sequence[int] | None = None
     ) -> None:
-        resolved = tuple(validate_magic_op(op)) if qs is None else tuple(int(q) for q in qs)
+        resolved = _validate_magic_op_cached(op) if qs is None else tuple(int(q) for q in qs)
         if self._branch_batch is not None:
             self._branch_batch.apply_magic(op.tag, resolved, mask=None)
             return
@@ -2769,30 +2814,18 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         return m_shots
 
     def _do_live_meas_or_reset(self, op: stim.CircuitInstruction, cname: str, gd: stim.GateData) -> None:
-        self._flush_magic()
-        args, raw = op.gate_args_copy(), op.targets_copy()
-        p_err = float(args[0]) if (gd.produces_measurements and args) else 0.0
-        if not (math.isfinite(p_err) and 0.0 <= p_err <= 1.0):
-            raise ValueError(f"Invalid measurement flip probability {p_err!r}")
-        specs: list[tuple[set[int], Any, bool, bool]] = []
-        if cname == "MPP":
-            for grp, inv in split_pauli_product_targets(op):
-                red, neg = reduce_hermitian_pauli_product(self._live_ref_tab.num_qubits, grp)
-                specs.append(({q for q, _ in red}, red, inv, neg))
-        elif cname in ("MXX", "MYY", "MZZ"):
-            pch = cname[-1]
-            for a, b_t in zip(raw[::2], raw[1::2]):
-                q0, q1 = int(a.qubit_value), int(b_t.qubit_value)
-                specs.append(({q0, q1}, [] if q0 == q1 else [(q0, pch), (q1, pch)], bool(a.is_inverted_result_target) ^ bool(b_t.is_inverted_result_target), False))
-        else:
-            basis: Literal["X", "Y", "Z"] = "X" if "X" in cname else ("Y" if "Y" in cname else "Z")
-            for gt in raw:
-                q, inv = int(gt.qubit_value), bool(gt.is_inverted_result_target)
-                specs.append(({q}, (q, basis) if gd.is_reset else [(q, basis)], inv, False))
+        if self._pending_magic:
+            self._flush_magic()
+        is_reset = gd.is_reset
+        produces_meas = gd.produces_measurements
+        p_err, specs = _parse_meas_reset_op(
+            op, cname, is_reset, produces_meas, self._live_ref_tab.num_qubits if cname == "MPP" else 0
+        )
         seen: set[int] = set()
         seg_len = 0
+        is_multi_m = produces_meas and cname in ("MPP", "MXX", "MYY", "MZZ")
         for supp, payload, inv, neg in specs:
-            if gd.produces_measurements and cname in ("MPP", "MXX", "MYY", "MZZ") and seg_len > 0 and (not supp or bool(seen & supp)):
+            if is_multi_m and seg_len > 0 and (not supp or bool(seen & supp)):
                 # Flush the previous segment's readout flips before projecting this product (Stim's draw order).
                 if p_err > 0.0:
                     self._apply_meas_flip_noise(p_err, seg_len)
@@ -2801,9 +2834,9 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             if self._branch_batch is not None:
                 trace = self._branch_batch.trace
                 m_idx = (
-                    trace.meas_cursor if (trace is not None and gd.produces_measurements) else None
+                    trace.meas_cursor if (trace is not None and produces_meas) else None
                 )
-                if gd.is_reset:
+                if is_reset:
                     m_shots = self._branch_batch.measure_or_reset(
                         (),
                         self.np_rng,
@@ -2816,21 +2849,21 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                     m_shots = self._branch_batch.measure_or_reset(
                         payload, self.np_rng, is_reset=False, negate=neg, meas_index=m_idx
                     )
-                if gd.produces_measurements and trace is not None:
+                if produces_meas and trace is not None:
                     trace.advance_meas_cursor(1)
                 rep_inv = inv
             else:
                 rep_inv = inv ^ neg
                 rec: MeasurementRecord | ResetRecord = (
                     self._compile_reset_ref(
-                        payload[0], payload[1], meas_index=0 if gd.produces_measurements else None,
+                        payload[0], payload[1], meas_index=0 if produces_meas else None,
                         invert_result=rep_inv, flip_prob=0.0,
                     )
-                    if gd.is_reset else
+                    if is_reset else
                     self._compile_meas_ref(payload, invert_result=rep_inv, flip_prob=0.0, meas_index=0)
                 )
-                m_shots = self._project_substep_batch(rec, negate_cmp=(neg and not gd.is_reset))
-            if gd.produces_measurements:
+                m_shots = self._project_substep_batch(rec, negate_cmp=(neg and not is_reset))
+            if produces_meas:
                 col_m = ~m_shots if rep_inv else m_shots.copy()
                 if self._alive is not None:
                     col_m &= self._alive
@@ -2879,35 +2912,39 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                     ),
                 )
             return
+        parsed = _parse_plain_unitary_op(op, name)
+        if parsed is not None:
+            canon, _arity, grps = parsed
+            if self._branch_batch is not None and condition_group_fn is None:
+                self._branch_batch.apply_unitary_groups(canon, grps, condition_met_mask)
+                return
+            for g_idx, grp in enumerate(grps):
+                self._apply_unitary_group(canon, grp, mask_at(g_idx))
+            return
         canon, arity = canonical_clifford_gate_name_and_arity(name)
         raw = op.targets_copy()
-        if arity == 2 and any(t.qubit_value is None for t in raw):
-            fb_axes = FEEDBACK_2Q_GATES.get(canon)
-            for p_idx, (a, b_t) in enumerate(zip(raw[::2], raw[1::2])):
-                mask_g = mask_at(p_idx)
-                if a.qubit_value is not None and b_t.qubit_value is not None:
-                    self._apply_unitary_group(canon, (int(a.qubit_value), int(b_t.qubit_value)), mask_g)
-                    continue
-                if fb_axes is None or (a.qubit_value is None and b_t.qubit_value is None):
-                    raise ValueError(f"Unsupported feedback pair {(a, b_t)} in {op!r}")
-                cl_t, q_t, pch = (a, int(b_t.qubit_value), fb_axes[1]) if (a.qubit_value is None and fb_axes[0] == "Z") else ((b_t, int(a.qubit_value), fb_axes[0]) if (b_t.qubit_value is None and fb_axes[1] == "Z") else (None, -1, ""))
-                if cl_t is None:
-                    raise ValueError(f"Invalid feedback control basis in {op!r}")
-                self._flush_magic()
-                cond = self._read_classical_cond(cl_t)
-                if mask_g is not None:
-                    cond = cond & mask_g
-                if self._alive is not None:
-                    cond = cond & self._alive
-                if np.any(cond):
-                    if self._branch_batch is not None:
-                        self._branch_batch.apply_pauli_1q(q_t, pch, cond, is_fault=False)
-                    else:
-                        self._apply_axis_to_shots(self._compile_axis([(q_t, pch)]), cond)
-            return
-        qs = [int(t.qubit_value) for t in raw]
-        for g_idx, off in enumerate(range(0, len(qs), arity)):
-            self._apply_unitary_group(canon, tuple(qs[off : off + arity]), mask_at(g_idx))
+        fb_axes = FEEDBACK_2Q_GATES.get(canon)
+        for p_idx, (a, b_t) in enumerate(zip(raw[::2], raw[1::2])):
+            mask_g = mask_at(p_idx)
+            if a.qubit_value is not None and b_t.qubit_value is not None:
+                self._apply_unitary_group(canon, (int(a.qubit_value), int(b_t.qubit_value)), mask_g)
+                continue
+            if fb_axes is None or (a.qubit_value is None and b_t.qubit_value is None):
+                raise ValueError(f"Unsupported feedback pair {(a, b_t)} in {op!r}")
+            cl_t, q_t, pch = (a, int(b_t.qubit_value), fb_axes[1]) if (a.qubit_value is None and fb_axes[0] == "Z") else ((b_t, int(a.qubit_value), fb_axes[0]) if (b_t.qubit_value is None and fb_axes[1] == "Z") else (None, -1, ""))
+            if cl_t is None:
+                raise ValueError(f"Invalid feedback control basis in {op!r}")
+            self._flush_magic()
+            cond = self._read_classical_cond(cl_t)
+            if mask_g is not None:
+                cond = cond & mask_g
+            if self._alive is not None:
+                cond = cond & self._alive
+            if np.any(cond):
+                if self._branch_batch is not None:
+                    self._branch_batch.apply_pauli_1q(q_t, pch, cond, is_fault=False)
+                else:
+                    self._apply_axis_to_shots(self._compile_axis([(q_t, pch)]), cond)
 
     def _apply_unitary_group(
         self, canon: str, grp: tuple[int, ...], mask_g: NDArray[np.bool_] | None
@@ -3011,6 +3048,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                 if all_q and all(q < bb.n_qubits for q in all_q):
                     px = np.zeros(bb.nw, dtype=np.uint64)
                     pz = np.zeros(bb.nw, dtype=np.uint64)
+                    bb._sync_U()
                     U = bb.U
                     for q in x_set:
                         px ^= U.x2x[q]
