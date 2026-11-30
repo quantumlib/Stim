@@ -157,6 +157,7 @@ def _assert_wheel_ok(whl_path: Path, plat: str) -> None:
         wheel_meta = next(n for n in wnames if n.endswith(".dist-info/WHEEL"))
         assert f"Tag: py3-none-{plat}" in zf.read(wheel_meta).decode("utf-8")
     assert "stimside/golden_digests.json" in wnames
+    assert not any("test_data" in n or "branch_oracle" in n for n in wnames)
     assert any(n.endswith(".dist-info/licenses/LICENSE") for n in wnames)
     for name in _CPP_NAMES + _HPP_NAMES + _SO_NAMES:
         assert f"stimside/_native/{name}" in wnames

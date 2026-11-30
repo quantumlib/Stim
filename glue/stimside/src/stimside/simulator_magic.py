@@ -2483,7 +2483,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                     trace.record_noise(hit[g_i].astype(np.int32))
             if not np.any(hit):
                 return
-            if bb is not None and trace is None and len(set(raw)) == len(raw):
+            if bb is not None and len(set(raw)) == len(raw):
                 gs, ss = np.nonzero(hit)
                 raw_arr = np.asarray(raw, dtype=np.intp)
                 bb.apply_pauli_sparse_fixed(
@@ -2501,13 +2501,20 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                     zm[q] ^= hit[g_i]
         else:
             edges = _pauli_noise_table(cname, tuple(args))
-            if bb is not None and trace is None:
+            if bb is not None:
                 hit_fast = u < edges[-1]
                 if not np.any(hit_fast):
+                    if trace is not None:
+                        trace.record_noise_zeros(hit_fast.shape[0])
                     return
                 if len(set(raw)) == len(raw):
                     gs, ss = np.nonzero(hit_fast)
                     idx_s = np.searchsorted(edges, u[gs, ss], side="right")
+                    if trace is not None:
+                        ch_mat = np.zeros(hit_fast.shape, dtype=np.int32)
+                        ch_mat[gs, ss] = idx_s.astype(np.int32) + 1
+                        for g_i in range(hit_fast.shape[0]):
+                            trace.record_noise(ch_mat[g_i])
                     raw_arr = np.asarray(raw, dtype=np.intp)
                     if arity == 1:
                         bb.apply_pauli_sparse_1q(

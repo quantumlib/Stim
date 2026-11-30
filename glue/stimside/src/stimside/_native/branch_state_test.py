@@ -38,10 +38,7 @@ from stimside._native import magic_kernels as mk
 
 _NATIVE = Path(bk.__file__).resolve().parent
 _PKG_ROOT = _NATIVE.parents[2]
-_BQFE_REF_PATH = Path(
-    "/usr/local/google/home/mliq/.gemini/jetski/brain/"
-    "a4cd4c57-114b-4c18-9db0-bcc178e62419/scratch/magic_ref/bqfe.py"
-)
+_BQFE_REF_PATH = _PKG_ROOT / "test_data" / "branch_oracle" / "bqfe.py"
 _SCALARS = {
     "size_t": ctypes.c_size_t,
     "uint8_t": ctypes.c_uint8,

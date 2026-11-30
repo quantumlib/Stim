@@ -8,7 +8,7 @@ Covers:
    & inverse, including 4-factor `CXSWAP`/`SWAPCX`), K1 relative pruning, `max_components` budget
    `-4` atomicity, multi-word resolve (`n = 65, 130`), and >=300 random resolve states vs dense
    (`< 1e-12`).
-2. Differential verification against read-only `scratch/magic_ref/mfe.py` (exact `is_clifford` &
+2. Differential verification against vendored `test_data/branch_oracle/mfe.py` (exact `is_clifford` &
    `choose_split` for `r <= 20`, exact canonical keys & sorted order, weights/amplitudes `< 1e-12`,
    `skip_clifford` parity).
 3. T3: Compact test-only per-shot moving-frame driver (`BranchStore` + `ReferenceCHPTableau` +
@@ -36,10 +36,7 @@ from stimside._magic.gates import DECOMP_1Q, DECOMP_2Q
 from stimside._native import branch_kernels as bk
 from stimside.util.reference_chp import ReferenceCHPTableau
 
-_MAGIC_REF_DIR = Path(
-    "/usr/local/google/home/mliq/.gemini/jetski/brain/"
-    "a4cd4c57-114b-4c18-9db0-bcc178e62419/scratch/magic_ref"
-)
+_MAGIC_REF_DIR = Path(__file__).resolve().parents[3] / "test_data" / "branch_oracle"
 _OMEGA = complex(math.sqrt(0.5), math.sqrt(0.5))
 _OMEGA_P = tuple(_OMEGA**k for k in range(8))
 
@@ -695,8 +692,7 @@ def test_resolve_multiword_65_and_130() -> None:
             assert abs(norm2 - 1.0) < 1e-12
             st.close()
 
-    # r > 20 exactness test: 21-qubit GHZ-like state with 1-split non-Clifford set
-    # |psi> = (|0...0> + |1...1>)/sqrt(2), apply T on q0 + 20 pairs (Z_k, Z_k Z_0) -> 2 branches.
+    # 21-qubit GHZ state with 1 non-Clifford axis (T on q0 -> 2 branches).
     n21 = 21
     with bk.BranchStore(n21) as store:
         st = bk.BranchState.zero(n21)
@@ -722,7 +718,7 @@ def test_resolve_multiword_65_and_130() -> None:
 
 
 # ---------------------------------------------------------------------------------------------
-# Group 2: Differential Verification against Read-Only `scratch/magic_ref/mfe.py`
+# Group 2: Differential Verification against Vendored `test_data/branch_oracle/mfe.py`
 # ---------------------------------------------------------------------------------------------
 
 
@@ -1303,3 +1299,187 @@ def test_t3_per_shot_driver_vs_dense_2000_random_circuits() -> None:
     gc.collect()
     assert bk.BranchStore.live_stores() == 0
     assert bk.BranchState.live_states() == 0
+
+
+# ---------------------------------------------------------------------------------------------
+# IP2 V5: Resolve Beyond 20 Independent Axes Against Independent Dense State Vector (Marked Slow)
+# ---------------------------------------------------------------------------------------------
+
+
+class _DenseSV24:
+    """Minimal independent dense statevector simulator (no stimside math) for V5."""
+
+    def __init__(self, n: int) -> None:
+        self.n = n
+        self.psi = np.zeros((2,) * n, dtype=np.complex128)
+        self.psi[(0,) * n] = 1.0
+
+    def h(self, q: int) -> None:
+        u = np.array([[1.0, 1.0], [1.0, -1.0]], dtype=np.complex128) / math.sqrt(2.0)
+        self.psi = np.moveaxis(np.tensordot(u, self.psi, axes=([1], [q])), 0, q)
+
+    def phase(self, q: int, ph: complex) -> None:
+        idx: list[Any] = [slice(None)] * self.n
+        idx[q] = 1
+        self.psi[tuple(idx)] *= ph
+
+    def cx(self, c: int, t: int) -> None:
+        idx: list[Any] = [slice(None)] * self.n
+        idx[c] = 1
+        sub = self.psi[tuple(idx)]
+        ax = t if t < c else t - 1
+        self.psi[tuple(idx)] = np.flip(sub, axis=ax).copy()
+
+    def cphase(self, qs: list[int], ph: complex) -> None:
+        idx: list[Any] = [slice(None)] * self.n
+        for q in qs:
+            idx[q] = 1
+        self.psi[tuple(idx)] *= ph
+
+    def measure(self, paulis: list[tuple[str, int]], outcome: int) -> float:
+        for p, q in paulis:
+            if p == "X":
+                self.h(q)
+            elif p == "Y":
+                self.phase(q, -1.0j)
+                self.h(q)
+        s = np.ones((1,) * self.n, dtype=np.float64)
+        for _, q in paulis:
+            shape = [1] * self.n
+            shape[q] = 2
+            s = s * np.array([1.0, -1.0], dtype=np.float64).reshape(shape)
+        proj = 0.5 * (1.0 + (1.0 - 2.0 * outcome) * s)
+        new = self.psi * proj
+        p = float(np.vdot(new, new).real)
+        self.psi = new / math.sqrt(p) if p > 0.0 else new
+        for p_lbl, q in paulis:
+            if p_lbl == "X":
+                self.h(q)
+            elif p_lbl == "Y":
+                self.h(q)
+                self.phase(q, 1.0j)
+        return p
+
+
+def _build_r20_case(case: str, seed: int) -> tuple[int, str, list[list[tuple[str, int]]]]:
+    rng = np.random.default_rng(seed)
+    lines: list[str] = []
+    if case in ("ccz7", "ccz8"):
+        k_ccz = int(case[3:])
+        n = 3 * k_ccz
+        lines.append("H " + " ".join(map(str, range(n))))
+        for _ in range(12):
+            a, b = (int(x) for x in rng.choice(n, 2, replace=False))
+            lines.append(f"CX {a} {b}")
+        perm = rng.permutation(n)
+        for k in range(k_ccz):
+            a, b, c = (int(x) for x in perm[3 * k : 3 * k + 3])
+            lines.append(f"I[CCZ] {a} {b} {c}")
+    elif case == "ccz5_t6":
+        n = 21
+        lines.append("H " + " ".join(map(str, range(n))))
+        perm = rng.permutation(n)
+        for k in range(5):
+            a, b, c = (int(x) for x in perm[3 * k : 3 * k + 3])
+            lines.append(f"I[CCZ] {a} {b} {c}")
+        for q in perm[15:]:
+            lines.append(f"I[{'T' if rng.random() < 0.5 else 'T_DAG'}] {int(q)}")
+        for _ in range(8):
+            a, b = (int(x) for x in rng.choice(n, 2, replace=False))
+            lines.append(f"CZ {a} {b}")
+    elif case == "ident24":
+        n = 24
+        lines.append("H " + " ".join(map(str, range(n))))
+        for blk in range(6):
+            qs = [4 * blk + j for j in range(4)]
+            for mask in range(1, 16):
+                sub = [qs[j] for j in range(4) if (mask >> j) & 1]
+                for a in sub[1:]:
+                    lines.append(f"CX {a} {sub[0]}")
+                lines.append(f"I[T] {sub[0]}")
+                for a in reversed(sub[1:]):
+                    lines.append(f"CX {a} {sub[0]}")
+    else:
+        raise ValueError(case)
+
+    meas: list[list[tuple[str, int]]] = []
+    if case != "ident24":
+        lines.append("MPP " + "*".join(f"X{q}" for q in range(n)))
+        meas.append([("X", q) for q in range(n)])
+        for q in range(n):
+            b = "X" if rng.random() < 0.5 else "Z"
+            lines.append(f"M{'X' if b == 'X' else ''} {q}")
+            meas.append([(b, q)])
+    else:
+        for q in range(n):
+            lines.append(f"MX {q}")
+            meas.append([("X", q)])
+    return n, "\n".join(lines), meas
+
+
+@pytest.mark.slow
+def test_v5_resolve_beyond_20_axes_dense_statevector() -> None:
+    """V5: Resolve with 21..24 independent axes (`ccz7`, `ccz5_t6`, `ident24`, `ccz8`) vs dense SV (< 1e-10)."""
+    from stimside import MagicsideSimulator
+
+    for case, seed, batch in (
+        ("ccz7", 1, 8),
+        ("ccz5_t6", 2, 8),
+        ("ident24", 3, 4),
+        ("ccz8", 4, 4),
+    ):
+        n, text, meas = _build_r20_case(case, seed)
+        circ = stim.Circuit(text)
+        sim = MagicsideSimulator(
+            circ, batch_size=batch, seed=seed, max_components=4096, _engine="branches", _probe=False
+        )
+        sim._enable_branch_trace(True)
+        sim.run()
+        rec = np.asarray(sim.get_final_measurement_records())
+        tr = sim._get_branch_trace()
+        assert tr is not None
+
+        if case == "ident24":
+            assert not rec.any(), "ident24 must measure all zeros"
+            ps = [p for s in range(batch) for (_, _, p) in tr.for_shot(s)["step_probs"]]
+            assert float(np.max(np.abs(np.asarray(ps) - 1.0))) < 1e-10
+            continue
+
+        worst = 0.0
+        seen: dict[tuple[int, ...], list[float]] = {}
+        for s in range(batch):
+            sp = tr.for_shot(s)["step_probs"]
+            assert len(sp) == len(meas)
+            key = tuple(int(q) for (_, q, _) in sp)
+            assert np.array_equal(rec[s].astype(int), np.asarray(key))
+            if key not in seen:
+                d = _DenseSV24(n)
+                for inst in circ:
+                    nm, tag = inst.name, inst.tag
+                    ts = [t.value for t in inst.targets_copy() if not t.is_combiner]
+                    if nm == "H":
+                        for q in ts:
+                            d.h(q)
+                    elif nm == "CX":
+                        for i in range(0, len(ts), 2):
+                            d.cx(ts[i], ts[i + 1])
+                    elif nm == "CZ":
+                        for i in range(0, len(ts), 2):
+                            d.cphase(ts[i : i + 2], -1.0)
+                    elif nm == "I" and tag == "T":
+                        for q in ts:
+                            d.phase(q, np.exp(1.0j * np.pi / 4.0))
+                    elif nm == "I" and tag == "T_DAG":
+                        for q in ts:
+                            d.phase(q, np.exp(-1.0j * np.pi / 4.0))
+                    elif nm == "I" and tag == "CCZ":
+                        for i in range(0, len(ts), 3):
+                            d.cphase(ts[i : i + 3], -1.0)
+                    elif nm in ("MPP", "M", "MX"):
+                        break
+                    else:
+                        raise ValueError(nm)
+                seen[key] = [d.measure(m, o) for m, o in zip(meas, key)]
+            got = np.asarray([p for (_, _, p) in sp], dtype=np.float64)
+            worst = max(worst, float(np.max(np.abs(got - np.asarray(seen[key], dtype=np.float64)))))
+        assert worst < 1e-10, f"V5 {case}: max prob diff {worst} >= 1e-10"

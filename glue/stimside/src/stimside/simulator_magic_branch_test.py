@@ -1397,6 +1397,8 @@ def test_wp6_sparse_pauli_and_correlated_noise_parity_and_replay(
 
 def test_v1_disjoint_ccz_k5_to_k10_bounded_search() -> None:
     """V1: First batch of k=5..10 disjoint CCZ followed by a measurement finishes quickly with 2^k branches."""
+    under_san = "sanitize" in os.environ.get("CXX", "") or bool(os.environ.get("ASAN_OPTIONS"))
+    time_bound = 30.0 if under_san else 5.0
     for k in range(5, 11):
         lines = [f"H {q}" for q in range(3 * k)]
         lines += [f"I[CCZ] {3 * i} {3 * i + 1} {3 * i + 2}" for i in range(k)]
@@ -1412,7 +1414,7 @@ def test_v1_disjoint_ccz_k5_to_k10_bounded_search() -> None:
         dt = time.perf_counter() - t0
         eng_warns = [w for w in caught if issubclass(w.category, sm.MagicsideEngineWarning)]
         assert not eng_warns, f"k={k} unexpectedly tripped probe: {eng_warns}"
-        assert dt < 5.0, f"k={k} took {dt:.3f}s (expected well under 2s)"
+        assert dt < time_bound, f"k={k} took {dt:.3f}s (bound={time_bound:.1f}s)"
         assert int(sim._branch_peak_per_shot().max()) == (1 << k)
         cnt = sim._branch_counters()
         assert cnt["engine_used"] == "branches"
@@ -1615,3 +1617,231 @@ def test_v3_lowering_cap_on_warm_store_matches_cold_store() -> None:
     gc.collect()
     assert bk.BranchStore.live_stores() == 0
     assert bk.BranchState.live_states() == 0
+
+
+# ---------------------------------------------------------------------------
+# IP2 Tests: V6 (code-scale noiseless SC), V7 (production sparse-noise trace & xmem_t replay),
+#            65,536-shot slow statistical tier, and V8 (sinter 2-worker)
+# ---------------------------------------------------------------------------
+
+def test_v6_noiseless_rotated_surface_code_d5_d7_d9() -> None:
+    """V6: Noiseless rotated surface code d = 5, 7, 9 (up to 188 qubits, 3 frame words): 0 flips."""
+    for d in (5, 7, 9):
+        circ = stim.Circuit.generated(
+            "surface_code:rotated_memory_z",
+            distance=d,
+            rounds=d,
+            after_clifford_depolarization=0.0,
+            before_round_data_depolarization=0.0,
+            before_measure_flip_probability=0.0,
+            after_reset_flip_probability=0.0,
+        )
+        if d == 9:
+            assert circ.num_qubits >= 160
+        sim = MagicsideSimulator(circ, batch_size=32, seed=200 + d, _engine="branches", _probe=False)
+        sim.run()
+        dets = np.asarray(sim.get_detector_flips())
+        obs = np.asarray(sim.get_observable_flips())
+        assert not dets.any(), f"d={d} had spurious detector flips"
+        assert not obs.any(), f"d={d} had spurious observable flips"
+        assert int(sim._branch_peak_per_shot().max()) == 1
+
+
+def test_v7_replay_run_direct_production_sparse_noise_and_xmem_t(monkeypatch: pytest.MonkeyPatch) -> None:
+    """V7: Trace runs the production sparse Pauli-noise path and replays exactly through `run_direct`."""
+    sparse_hits = {"fixed": 0, "1q": 0, "2q": 0}
+    orig_fixed = bb.BranchBatch.apply_pauli_sparse_fixed
+    orig_1q = bb.BranchBatch.apply_pauli_sparse_1q
+    orig_2q = bb.BranchBatch.apply_pauli_sparse_2q
+
+    def _wrap_fixed(self, *a, **kw):
+        sparse_hits["fixed"] += 1
+        return orig_fixed(self, *a, **kw)
+
+    def _wrap_1q(self, *a, **kw):
+        sparse_hits["1q"] += 1
+        return orig_1q(self, *a, **kw)
+
+    def _wrap_2q(self, *a, **kw):
+        sparse_hits["2q"] += 1
+        return orig_2q(self, *a, **kw)
+
+    monkeypatch.setattr(bb.BranchBatch, "apply_pauli_sparse_fixed", _wrap_fixed)
+    monkeypatch.setattr(bb.BranchBatch, "apply_pauli_sparse_1q", _wrap_1q)
+    monkeypatch.setattr(bb.BranchBatch, "apply_pauli_sparse_2q", _wrap_2q)
+
+    # 1. Mixed sparse noise circuit with X/Y/Z, DEPOLARIZE1/2, PAULI_CHANNEL_1/2, T, CCZ.
+    circ_mix = stim.Circuit(
+        """
+        R 0 1 2 3
+        H 0 1 2 3
+        X_ERROR(0.25) 0 1
+        DEPOLARIZE1(0.25) 0 1 2 3
+        PAULI_CHANNEL_1(0.1, 0.1, 0.1) 2 3
+        I[T] 0 1
+        CX 0 1 2 3
+        DEPOLARIZE2(0.25) 0 1 2 3
+        I[CCZ] 0 1 2
+        H 0 1 2 3
+        M 0 1 2 3
+        """
+    )
+    sim_mix = MagicsideSimulator(circ_mix, batch_size=32, seed=701, _engine="branches", _probe=False)
+    sim_mix._enable_branch_trace(True)
+    sim_mix.run()
+    assert sparse_hits["fixed"] > 0 and sparse_hits["1q"] > 0 and sparse_hits["2q"] > 0
+
+    tr_mix = sim_mix._get_branch_trace()
+    assert tr_mix is not None
+    recs_mix = sim_mix.get_final_measurement_records()
+    plan_mix = compile_direct(circ_mix)
+    for s in range(32):
+        st_s = tr_mix.for_shot(s)
+        res = run_direct(
+            plan_mix,
+            pauli_noise_trace=st_s["pauli_noise_trace"],
+            reset_outcomes=st_s["reset_outcomes"],
+            requested_quantum_outcomes=st_s["requested_quantum_outcomes"],
+        )
+        assert np.array_equal(res.measurements, recs_mix[s])
+        expected_log_mass = sum(math.log(max(p, 1e-300)) for _, _, p in st_s["step_probs"])
+        assert abs(res.log_branch_mass - expected_log_mass) < 1e-10
+
+    # 2. Exact replay through run_direct on xmem_t(6) (rotated surface code X memory with 6 T gates).
+    circ_xmem = _xmem_t(6)
+    sim_x = MagicsideSimulator(circ_xmem, batch_size=16, seed=702, _engine="branches", _probe=False)
+    sim_x._enable_branch_trace(True)
+    sim_x.run()
+    tr_x = sim_x._get_branch_trace()
+    assert tr_x is not None
+    recs_x = sim_x.get_final_measurement_records()
+    plan_x = compile_direct(circ_xmem)
+    for s in range(16):
+        st_s = tr_x.for_shot(s)
+        res = run_direct(
+            plan_x,
+            pauli_noise_trace=st_s["pauli_noise_trace"],
+            reset_outcomes=st_s["reset_outcomes"],
+            requested_quantum_outcomes=st_s["requested_quantum_outcomes"],
+        )
+        assert np.array_equal(res.measurements, recs_x[s])
+        expected_log_mass = sum(math.log(max(p, 1e-300)) for _, _, p in st_s["step_probs"])
+        assert abs(res.log_branch_mass - expected_log_mass) < 1e-10
+
+
+@pytest.mark.slow
+def test_slow_engine_comparison_65536_shots() -> None:
+    """Slow high-power statistical tier (>= 65,536 shots/engine, fixed seeds) for noisy & leaky circuits."""
+    from scipy.stats import chi2 as chi2_dist
+
+    for label, circ, use_leak, seed_t, seed_b in (
+        ("xmem_t6", _xmem_t(6), False, 20261, 20262),
+        ("c08_leak", _corpus_circuit("c08_magic_with_leakage")[0], True, 20263, 20264),
+    ):
+        shots = 65536
+        batch = 4096
+        n_det = int(circ.num_detectors)
+        hists: dict[str, np.ndarray] = {}
+        accs: dict[str, int] = {}
+        for eng, sd in (("terms", seed_t), ("branches", seed_b)):
+            h = LeakageUint8Magic().compile_op_handler(circuit=circ, batch_size=batch) if use_leak else None
+            sim = MagicsideSimulator(circ, compiled_op_handler=h, batch_size=batch, seed=sd, _engine=eng)
+            hist = np.zeros(n_det + 1, dtype=np.int64)
+            acc = 0
+            for b in range(shots // batch):
+                if b > 0:
+                    sim.clear()
+                sim.run()
+                dets = np.asarray(sim.get_detector_flips())
+                any_d = dets.any(axis=1)
+                acc += int((~any_d).sum())
+                first = np.where(any_d, dets.argmax(axis=1), n_det)
+                hist += np.bincount(first, minlength=n_det + 1)
+            hists[eng] = hist
+            accs[eng] = acc
+        p_pool = (accs["terms"] + accs["branches"]) / (2 * shots)
+        se = math.sqrt(max(p_pool * (1.0 - p_pool), 1e-300) * (2.0 / shots))
+        z = (accs["branches"] - accs["terms"]) / (shots * se)
+        assert abs(z) < 3.5, f"{label}: |z|={abs(z):.3f}"
+        h1, h2 = hists["terms"], hists["branches"]
+        keep = (h1 + h2) >= 10
+        p1 = np.append(h1[keep], h1[~keep].sum()) if (~keep).any() else h1
+        p2 = np.append(h2[keep], h2[~keep].sum()) if (~keep).any() else h2
+        nz = (p1 + p2) > 0
+        p1, p2 = p1[nz].astype(float), p2[nz].astype(float)
+        exp = 0.5 * (p1 + p2)
+        stat = float((((p1 - exp) ** 2 + (p2 - exp) ** 2) / exp).sum())
+        df = max(1, len(p1) - 1)
+        pval = float(chi2_dist.sf(stat, df))
+        assert pval > 0.005, f"{label}: chi2 p={pval:.4g} (stat={stat:.2f}, df={df})"
+
+
+@pytest.mark.slow
+def test_v8_sinter_collect_two_workers_under_branch_env() -> None:
+    """V8: `sinter.collect(num_workers=2)` under `STIMSIDE_MAGICSIDE_ENGINE=branches` matches terms."""
+    src_dir = Path(__file__).resolve().parents[1]
+    script = """
+import json, sinter, stim
+from stimside import MagicsideSampler
+
+circ = stim.Circuit.generated(
+    "surface_code:rotated_memory_x",
+    distance=3,
+    rounds=3,
+    after_clifford_depolarization=0.003,
+    before_round_data_depolarization=0.003,
+    before_measure_flip_probability=0.003,
+    after_reset_flip_probability=0.003,
+)
+# Insert 4 T gates (2 T + 2 T_DAG cancelling pair structure with noise between)
+lines = str(circ).splitlines()
+out_lines = []
+inserted = False
+for line in lines:
+    out_lines.append(line)
+    if not inserted and line.startswith("RX "):
+        out_lines.append("I[T] 1 3")
+        out_lines.append("DEPOLARIZE1(0.003) 1 3")
+        out_lines.append("I[T_DAG] 1 3")
+        inserted = True
+c_magic = stim.Circuit("\\n".join(out_lines))
+dem = circ.detector_error_model(decompose_errors=True)
+task = sinter.Task(circuit=c_magic, detector_error_model=dem, json_metadata={"d": 3})
+stats = sinter.collect(
+    num_workers=2,
+    tasks=[task],
+    decoders=["magicside"],
+    custom_decoders={"magicside": MagicsideSampler(batch_size=256, seed=12345)},
+    max_shots=4096,
+    max_errors=4096,
+)
+s = stats[0]
+print(json.dumps({"shots": s.shots, "errors": s.errors, "discards": s.discards}))
+"""
+    results: dict[str, dict[str, int]] = {}
+    for eng in ("terms", "branches"):
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(src_dir),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "OMP_NUM_THREADS": "1",
+            "STIMSIDE_MAGICSIDE_ENGINE": eng,
+        }
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", script],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=120,
+            check=False,
+        )
+        assert proc.returncode == 0, f"eng={eng} rc={proc.returncode}\n{proc.stdout}\n{proc.stderr}"
+        results[eng] = json.loads(proc.stdout.strip().splitlines()[-1])
+
+    rt, rb = results["terms"], results["branches"]
+    assert rt["shots"] >= 4096 and rb["shots"] >= 4096
+    p = (rt["errors"] + rb["errors"]) / (rt["shots"] + rb["shots"])
+    if p > 0.0 and p < 1.0:
+        se = math.sqrt(p * (1.0 - p) * (1.0 / rt["shots"] + 1.0 / rb["shots"]))
+        z = (rb["errors"] / rb["shots"] - rt["errors"] / rt["shots"]) / se
+        assert abs(z) < 3.5, f"sinter 2-worker mismatch: terms={rt} branches={rb} z={z:.3f}"

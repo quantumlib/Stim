@@ -136,6 +136,20 @@ PYTHONPATH=src taskset -c 2 python -B benchmarks/compare_magic_engines.py \
     --circuit /path/to/w2m_p1e3.stim --shots 102400 --batch-size 4096 --seed 101 --check
 PYTHONPATH=src taskset -c 2 python -B benchmarks/compare_magic_engines.py \
     --circuit /path/to/w2m_loss1e3.stim --shots 102400 --batch-size 4096 --seed 201 --check
+
+# AddressSanitizer + UndefinedBehaviorSanitizer run on the 7 branch test files (build honors CXX):
+# Build in a clean temporary copy or remove cached .so/.build_id files first so CXX takes effect.
+export CXX="g++ -fsanitize=address,undefined -fno-omit-frame-pointer -g"
+export LD_PRELOAD="$(g++ -print-file-name=libasan.so) $(g++ -print-file-name=libstdc++.so.6)"
+export ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1
+PYTHONPATH=src python -B -m pytest -q -o cache_dir=/tmp/pytest_asan \
+    src/stimside/_native/branch_state_test.py \
+    src/stimside/_native/branch_kernels_test.py \
+    src/stimside/_magic/branch_resolve_test.py \
+    src/stimside/_magic/branch_store_test.py \
+    src/stimside/simulator_magic_branch_test.py \
+    src/stimside/simulator_magic_branch_counters_test.py \
+    src/stimside/simulator_magic_branch_leakage_test.py
 ```
 
 ## Related checks that are NOT here

@@ -1,19 +1,18 @@
 """T14 differential verification & T15 C++ kernel hardening tests for `_native.branch_kernels`.
 
 Covers:
-1. T14 Differential Verification against `scratch/magic_ref/{bqfe,mfe,bsm}.py` (with zero skips
-   when `scratch/magic_ref` is present and a compact self-contained test-only fallback oracle if
-   absent, plus a dedicated test exercising the fallback path):
+1. T14 Differential Verification against vendored `test_data/branch_oracle/{bqfe,mfe,bsm}.py`
+   (excluded from wheels; no silent stand-ins):
    - T14a (`bqfe.py`): small `n = 1..8` (>=300 random states) and multi-word `n in {63, 64, 65, 130}`
      with `d > 64` (incl. `d = 65, 70, 130`): `pauli`, `qturn`, `zproject`, `project`, `definite`,
      `generators`, `canon`, exact canonical byte key, `overlap`, `same_phase`, `dense("big")`.
    - T14b (`mfe.py`): `is_clifford` & `choose_split(max_depth=5)` on >=1,000 random/RM/boundary
-     `r in {15, 17, 19, 20}` parity sets (100% exact equality); resolve + `step_rotations` +
-     `step_qturns` (`skip_clifford` with `scal=1`) on >=150 single/multi-branch states (`n = 2..7`),
+     `r in {15, 17, 19, 20}` parity sets; resolve + `step_rotations` + `step_qturns`
+     (`skip_clifford` with `scal=1`) on >=150 single/multi-branch states (`n = 2..7`),
      K1 canceling-branch pruning, and multi-word resolve (`n = 65, 130`).
-   - T14c (`bsm.py`): `bsm.Machine` replay on `authors` (`n = 20`, 256 shots + `max_nodes=50` pass)
-     and 20 random Clifford+T+CCZ+M+CORR+loss circuits (`n = 3..6`, also vs dense statevector),
-     explicitly accounting for C++ GF(2) absorption kicks (`F ^= Q_bar`).
+   - T14c (`bsm.py`): `bsm.Machine` replay on an in-repo 16-qubit Clifford+T+CCZ+loss circuit
+     (256 shots + `max_nodes=50` pass) and 20 random Clifford+T+CCZ+M+CORR+loss circuits
+     (`n = 3..6`, also vs dense statevector), plus env-gated authors' circuit replay.
 2. T15 Hostile Inputs, Multi-Word (130+, 193), Genuine C++ OOM, Threading, `os.fork()` & Warnings:
    - Exhaustive 41-entrypoint hostile C ABI sweep (asserting `len(bk._SPECS) == 41`) including
      dirty tail bits (`x` & `z`), cache-hit validation bypass regressions on `step_rotations` and
@@ -53,20 +52,8 @@ from stimside._native import branch_kernels as bk
 
 _NATIVE_DIR = Path(bk.__file__).resolve().parent
 _SRC_DIR = _NATIVE_DIR.parents[1]
-_MAGIC_REF_DIR = Path(
-    "/usr/local/google/home/mliq/.gemini/jetski/brain/"
-    "a4cd4c57-114b-4c18-9db0-bcc178e62419/scratch/magic_ref"
-)
-_REF_MOD_NAMES = (
-    "bqfe",
-    "mfe",
-    "bsm",
-    "bhs",
-    "mr_core",
-    "fold3",
-    "authors_circuit",
-    "wbranch",
-)
+_ORACLE_DIR = _SRC_DIR.parent / "test_data" / "branch_oracle"
+_REF_MOD_NAMES = ("bqfe", "mfe", "bsm")
 _OMEGA = complex(math.sqrt(0.5), math.sqrt(0.5))
 _OMEGA_P = tuple(_OMEGA**k for k in range(8))
 _IPOW = (1.0 + 0.0j, 1.0j, -1.0 + 0.0j, -1.0j)
@@ -163,32 +150,25 @@ def _phase_aligned_diff(a: np.ndarray, b: np.ndarray) -> float:
 
 
 # =============================================================================================
-# Section A — Dynamic `scratch/magic_ref` Loader & Compact Test-Only Fallback Oracle
+# Section A — Vendored Test-Data Oracle Loader (`test_data/branch_oracle`) & Dense Helper
 # =============================================================================================
 
 
 @contextlib.contextmanager
-def _magic_ref_modules(ref_dir: Path | None = None):
-    """Load `scratch/magic_ref/{bqfe,mfe,bsm,bhs}` cleanly, restoring `sys.path`/`sys.modules`."""
-    target = _MAGIC_REF_DIR if ref_dir is None else ref_dir
-    try:
-        has_dir = target.is_dir()
-    except OSError:
-        has_dir = False
-    if not has_dir:
-        yield None
-        return
+def _oracle_modules():
+    """Load vendored `test_data/branch_oracle/{bqfe,mfe,bsm}` cleanly, restoring `sys.path`/`sys.modules`."""
+    if not _ORACLE_DIR.is_dir():
+        pytest.skip(f"Vendored branch oracle not present (wheel-only install): {_ORACLE_DIR}")
     saved_path = list(sys.path)
     saved_mods = {name: sys.modules.get(name) for name in _REF_MOD_NAMES}
     for name in _REF_MOD_NAMES:
         sys.modules.pop(name, None)
-    sys.path.insert(0, str(target))
+    sys.path.insert(0, str(_ORACLE_DIR))
     try:
         bqfe = importlib.import_module("bqfe")
         mfe = importlib.import_module("mfe")
         bsm = importlib.import_module("bsm")
-        bhs = importlib.import_module("bhs")
-        yield (bqfe, mfe, bsm, bhs)
+        yield (bqfe, mfe, bsm)
     finally:
         sys.path[:] = saved_path
         for name, mod in saved_mods.items():
@@ -198,8 +178,8 @@ def _magic_ref_modules(ref_dir: Path | None = None):
                 sys.modules[name] = mod
 
 
-class _FallbackOracle:
-    """Compact test-only oracle used ONLY when `scratch/magic_ref` is absent (zero skips)."""
+class _DenseOps:
+    """Minimal big-endian dense statevector operators for cross-checking small circuits in T14c."""
 
     @staticmethod
     def _bitrev(val: int, n: int) -> int:
@@ -242,134 +222,17 @@ class _FallbackOracle:
         pv = cls.dense_pauli_big(vec, n, x_i, z_i, k)
         return 0.5 * (1.0 + we) * vec + 0.5 * (1.0 - we) * pv
 
-    @classmethod
-    def dense_definite_big(cls, vec: np.ndarray, n: int, x_i: int, z_i: int, k: int) -> int:
-        pv = cls.dense_pauli_big(vec, n, x_i, z_i, k)
-        ev = complex(np.vdot(vec, pv)).real
-        if abs(ev - 1.0) < 1e-9:
-            return 1
-        if abs(ev + 1.0) < 1e-9:
-            return -1
-        return 0
 
-    @staticmethod
-    def is_clifford(parities: list[int]) -> bool:
-        uniq = sorted(set(parities))
-        if not uniq:
-            return True
-        if len(uniq) < 15:
-            return False
-        r = max(x.bit_length() for x in uniq)
-        if r > 20:
-            return False
-        f = np.zeros(1 << r, dtype=np.uint8)
-        f[uniq] = 1
-        for b in range(r):
-            step = 1 << b
-            f = f.reshape(-1, 2 * step)
-            f[:, :step] ^= f[:, step:]
-            f = f.reshape(-1)
-        idx = np.flatnonzero(f)
-        for v in idx:
-            if 1 <= int(v).bit_count() <= 3:
-                return False
-        return True
-
-    @staticmethod
-    def quotient(parities: list[int], lam: int) -> list[int]:
-        piv = (lam & -lam).bit_length() - 1
-        counts: dict[int, int] = {}
-        for x in parities:
-            y = x ^ lam if (x >> piv) & 1 else x
-            if y:
-                counts[y] = counts.get(y, 0) ^ 1
-        return sorted(y for y, c in counts.items() if c)
-
-    @classmethod
-    def choose_split(cls, parities: list[int], max_depth: int = 5) -> tuple[int, int]:
-        uniq = sorted(set(parities))
-        if cls.is_clifford(uniq):
-            return 0, 0
-
-        def dfs(cur: list[int], depth: int) -> int | None:
-            if cls.is_clifford(cur):
-                return 0
-            if depth == 0:
-                return None
-            x0 = cur[0]
-            for lam in [x0] + [x0 ^ y for y in cur[1:]]:
-                q = cls.quotient(cur, lam)
-                if dfs(q, depth - 1) is not None:
-                    return lam
-            return None
-
-        for d in range(1, max_depth + 1):
-            hit = dfs(uniq, d)
-            if hit is not None:
-                return hit, d
-        return uniq[0], 0
-
-
-def test_magic_ref_available_when_dir_present() -> None:
-    """Confirm real `scratch/magic_ref` loads cleanly whenever `_MAGIC_REF_DIR` exists."""
-    try:
-        has_dir = _MAGIC_REF_DIR.is_dir()
-    except OSError:
-        has_dir = False
-    with _magic_ref_modules() as refs:
-        if has_dir:
-            assert refs is not None
-            bqfe, mfe, bsm, bhs = refs
-            assert hasattr(bqfe, "Q") and hasattr(mfe, "MF")
-            assert hasattr(bsm, "Machine") and hasattr(bhs, "load")
-        else:
-            assert refs is None
+def test_vendored_oracle_loads_cleanly() -> None:
+    """Confirm vendored `test_data/branch_oracle/{bqfe,mfe,bsm}` loads cleanly."""
+    with _oracle_modules() as (bqfe, mfe, bsm):
+        assert hasattr(bqfe, "Q") and hasattr(mfe, "MF")
+        assert hasattr(bsm, "Machine") and hasattr(bsm, "kinds_probs")
 
 
 # =============================================================================================
-# Section B — T14 Differential Verification vs `scratch/magic_ref/{bqfe,mfe,bsm}.py`
+# Section B — T14 Differential Verification vs Vendored `test_data/branch_oracle/{bqfe,mfe,bsm}`
 # =============================================================================================
-
-
-def _run_t14a_with_fallback(rng: np.random.Generator) -> float:
-    max_err = 0.0
-    for n in range(1, 7):
-        nw = _nw(n)
-        for _ in range(15):
-            st = bk.BranchState.zero(n)
-            vec = np.zeros(1 << n, dtype=np.complex128)
-            vec[0] = 1.0
-            try:
-                for _ in range(n + 2):
-                    xi, zi = _rand_mask(rng, n), _rand_mask(rng, n)
-                    k = _herm_kappa(xi, zi, bool(rng.integers(0, 2)))
-                    xw, zw = _int_to_words(xi, nw), _int_to_words(zi, nw)
-                    if rng.random() < 0.7:
-                        sc = st.qturn(xw, zw, k)
-                        vec = _FallbackOracle.dense_qturn_big(vec, n, xi, zi, k) / sc
-                    else:
-                        sc = st.pauli(xw, zw, k)
-                        vec = _FallbackOracle.dense_pauli_big(vec, n, xi, zi, k) / sc
-                err = float(np.max(np.abs(st.dense("big") - vec)))
-                max_err = max(max_err, err)
-                assert err < 1e-12
-                xi, zi = _rand_mask(rng, n), _rand_mask(rng, n)
-                k = _herm_kappa(xi, zi, bool(rng.integers(0, 2)))
-                xw, zw = _int_to_words(xi, nw), _int_to_words(zi, nw)
-                assert st.definite(xw, zw, k) == _FallbackOracle.dense_definite_big(
-                    vec, n, xi, zi, k
-                )
-                m = int(rng.integers(0, 2))
-                f_cpp = st.project(xw, zw, k, m)
-                norm_ref, vec_ref = _FallbackOracle.dense_project_big(vec, n, xi, zi, k, m)
-                assert abs(abs(f_cpp) - norm_ref) < 1e-12
-                if abs(f_cpp) > 0:
-                    err_p = _phase_aligned_diff(st.dense("big"), vec_ref)
-                    max_err = max(max_err, err_p)
-                    assert err_p < 1e-12
-            finally:
-                st.close()
-    return max_err
 
 
 def _gf2_rank_pauli_gens(gx: np.ndarray, gz: np.ndarray, n: int) -> int:
@@ -393,11 +256,7 @@ def _gf2_rank_pauli_gens(gx: np.ndarray, gz: np.ndarray, n: int) -> int:
 def test_t14a_bqfe_differential_small_and_multiword() -> None:
     """T14a: Differential verification against `bqfe.py` on small `n=1..8` and multi-word `n<=130, d>64`."""
     rng = np.random.default_rng(20260501)
-    with _magic_ref_modules() as refs:
-        if refs is None:
-            _run_t14a_with_fallback(rng)
-            return
-        bqfe, _, _, _ = refs
+    with _oracle_modules() as (bqfe, _, _):
         max_amp_err = 0.0
         max_scalar_err = 0.0
 
@@ -667,52 +526,10 @@ def _make_commuting_paulis_int(
     return out
 
 
-def _run_t14b_with_fallback(rng: np.random.Generator) -> None:
-    # 1. is_clifford & choose_split on 100 random parity sets
-    for _ in range(100):
-        r = int(rng.integers(1, 7))
-        sz = int(rng.integers(1, min((1 << r) - 1, 18) + 1))
-        O = sorted(int(x) for x in rng.choice(np.arange(1, 1 << r), size=sz, replace=False))
-        assert bk.is_clifford(O) == _FallbackOracle.is_clifford(O)
-        assert bk.choose_split(O, max_depth=5) == _FallbackOracle.choose_split(O, max_depth=5)
-
-    # 2. Resolve & step_qturns vs dense oracle on 20 states
-    for _ in range(20):
-        n = int(rng.integers(2, 6))
-        nw = _nw(n)
-        st = bk.BranchState.zero(n)
-        vec = np.zeros(1 << n, dtype=np.complex128)
-        vec[0] = 1.0
-        store = bk.BranchStore(n)
-        try:
-            for _ in range(n + 1):
-                xi, zi = _rand_mask(rng, n), _rand_mask(rng, n)
-                k = _herm_kappa(xi, zi, bool(rng.integers(0, 2)))
-                sc = st.qturn(_int_to_words(xi, nw), _int_to_words(zi, nw), k)
-                vec = _FallbackOracle.dense_qturn_big(vec, n, xi, zi, k) / sc
-            turns = _make_commuting_paulis_int(rng, n, int(rng.integers(1, 5)))
-            ax_x = np.stack([_int_to_words(x, nw) for x, _, _, _ in turns])
-            ax_z = np.stack([_int_to_words(z, nw) for _, z, _, _ in turns])
-            ax_k = np.array([k for _, _, k, _ in turns], dtype=np.uint8)
-            ax_e = np.array([e for _, _, _, e in turns], dtype=np.uint8)
-            nid = store.node_from_branches([1.0 + 0j], [st], ax_x, ax_z, ax_k, ax_e)
-            rid = store.resolve_node(nid)
-            for x, z, k, e in turns:
-                vec = _FallbackOracle.dense_turn_big(vec, n, x, z, k, e)
-            assert float(np.max(np.abs(store.node_dense(rid, "big") - vec))) < 1e-12
-        finally:
-            st.close()
-            store.close()
-
-
 def test_t14b_mfe_differential_clifford_split_resolve_and_qturns() -> None:
     """T14b: Differential verification vs `mfe.py` (`is_clifford`, `choose_split`, resolve, qturns)."""
     rng = np.random.default_rng(20260502)
-    with _magic_ref_modules() as refs:
-        if refs is None:
-            _run_t14b_with_fallback(rng)
-            return
-        bqfe, mfe, _, _ = refs
+    with _oracle_modules() as (bqfe, mfe, _):
 
         # 1. >= 1,000 random + RM + boundary r in {15, 17, 19, 20} parity sets
         parity_cases: list[list[int]] = []
@@ -1241,27 +1058,27 @@ def _dense_replay_small_circuit(
                 skipped = True
             else:
                 for (px, pz, pk), e in H.frame.axes[t]:
-                    psi = _FallbackOracle.dense_turn_big(psi, n, px, pz, pk, e)
+                    psi = _DenseOps.dense_turn_big(psi, n, px, pz, pk, e)
         elif k in ("CX", "CZ"):
             if lost & int(H.opmask[t]):
                 skipped = True
                 scal, labs = H.frame.skip[t]
                 psi = psi * scal
                 for px, pz, pk in labs:
-                    psi = _FallbackOracle.dense_qturn_big(psi, n, px, pz, pk)
+                    psi = _DenseOps.dense_qturn_big(psi, n, px, pz, pk)
         elif k == "M":
             j = H.midx[t]
             q = op[1]
             mx, mz, mk = H.frame.meas[t]
             m = int(rec[j])
-            norm, psi = _FallbackOracle.dense_project_big(psi, n, mx, mz, mk, m)
+            norm, psi = _DenseOps.dense_project_big(psi, n, mx, mz, mk, m)
             probs_out.append(norm * norm)
             last = (last & ~(1 << q)) | (m << q)
         elif k == "CORR":
             q = op[1]
             if (last >> q) & 1:
                 cx, cz, ck = H.frame.corr[t][0]
-                psi = _FallbackOracle.dense_pauli_big(psi, n, cx, cz, ck)
+                psi = _DenseOps.dense_pauli_big(psi, n, cx, cz, ck)
             lost &= ~(1 << q)
 
         lo, hi = bnd[t], bnd[t + 1]
@@ -1272,7 +1089,7 @@ def _dense_replay_small_circuit(
                 kk = int(H.opt_kind[opt[idx]])
                 if kk == 0:  # KIND_P
                     lx, lz, lk = H.opt_lab[opt[idx]]
-                    psi = _FallbackOracle.dense_pauli_big(psi, n, lx, lz, lk)
+                    psi = _DenseOps.dense_pauli_big(psi, n, lx, lz, lk)
                 elif kk == 1:  # KIND_L
                     lost |= 1 << int(H.opt_aux[opt[idx]])
     return probs_out, psi
@@ -1350,81 +1167,21 @@ def _make_random_bsm_circuit(
     return ops, sites
 
 
-def _run_t14c_with_fallback(rng: np.random.Generator) -> None:
-    """Fallback batched store vs dense walk on 5 random circuits when `scratch/magic_ref` absent."""
-    for _ in range(5):
-        n = 4
-        nw = 1
-        store = bk.BranchStore(n)
-        try:
-            nid = 0
-            fx, fz = 0, 0
-            vec = np.zeros(1 << n, dtype=np.complex128)
-            vec[0] = 1.0
-            for step in range(8):
-                xi, zi = _rand_mask(rng, n), _rand_mask(rng, n)
-                k = _herm_kappa(xi, zi, bool(rng.integers(0, 2)))
-                if step % 3 == 0:
-                    ax_x = np.array([[xi]], dtype=np.uint64)
-                    ax_z = np.array([[zi]], dtype=np.uint64)
-                    k_eff = (k + (2 if _anti_int(fx, fz, xi, zi) else 0)) & 3
-                    nid = store.step_rotations(
-                        nid, step + 1, bk.MBR_KIND_T, 0, ax_x, ax_z,
-                        np.array([k_eff], dtype=np.uint8), np.array([1], dtype=np.uint8),
-                    )
-                    vec = _FallbackOracle.dense_turn_big(vec, n, xi, zi, k, 1)
-                elif step % 3 == 1:
-                    qt_x = np.array([[xi]], dtype=np.uint64)
-                    qt_z = np.array([[zi]], dtype=np.uint64)
-                    k_eff = (k + (2 if _anti_int(fx, fz, xi, zi) else 0)) & 3
-                    nid = store.step_qturns(
-                        nid, step + 1, bk.MBR_KIND_SKIP, 0, qt_x, qt_z,
-                        np.array([k_eff], dtype=np.uint8),
-                    )
-                    vec = _FallbackOracle.dense_qturn_big(vec, n, xi, zi, k)
-                else:
-                    p0, c0, c1, mt, abs_x, abs_z = store.step_meas(
-                        nid, step + 1, bk.MBR_KIND_MEAS,
-                        _int_to_words(xi, nw), _int_to_words(zi, nw), k,
-                    )
-                    s_bit = _anti_int(fx, fz, xi, zi)
-                    p_true_0 = (1.0 - p0) if s_bit else p0
-                    m_true = 0 if p_true_0 >= 0.5 else 1
-                    inner_m = m_true ^ s_bit
-                    norm_ref, vec = _FallbackOracle.dense_project_big(vec, n, xi, zi, k, m_true)
-                    p_cpp = (1.0 - p0) if inner_m else p0
-                    assert abs(p_cpp - norm_ref * norm_ref) < 1e-12
-                    if mt == bk.MBR_MEAS_ABSORBED and inner_m == 1:
-                        fx ^= int(abs_x[0])
-                        fz ^= int(abs_z[0])
-                    nid = c1 if inner_m else c0
-            psi_cpp = _FallbackOracle.dense_pauli_big(
-                store.node_dense(nid, "big"), n, fx, fz, _herm_kappa(fx, fz, False)
-            )
-            assert _phase_aligned_diff(psi_cpp, vec) < 1e-12
-        finally:
-            store.close()
-
-
-def test_t14c_bsm_differential_authors_and_random_circuits() -> None:
-    """T14c: Replay `bsm.Machine` on `authors` (n=20) & 20 random circuits vs C++ `BranchStore`."""
+def test_t14c_bsm_differential_inrepo_and_random_circuits() -> None:
+    """T14c: Replay `bsm.Machine` on an in-repo 16q circuit & 20 random circuits vs C++ `BranchStore`."""
     rng = np.random.default_rng(20260503)
-    with _magic_ref_modules() as refs:
-        if refs is None:
-            _run_t14c_with_fallback(rng)
-            return
-        bqfe, _, bsm, bhs = refs
+    with _oracle_modules() as (bqfe, _, bsm):
+        # 1. In-repo 16-qubit Clifford+T+CCZ+M+CORR+loss circuit: 256 shots at normal cap + max_nodes=50 pass
+        n_big = 16
+        ops_big, sites_big = _make_random_bsm_circuit(np.random.default_rng(20260516), n_big)
+        probs_big = bsm.kinds_probs(0.03, 0.03, 0.03)
 
-        # 1. Authors circuit (n=20): 256 shots at normal cap + 128 shots at max_nodes=50
-        n_auth, ops_auth, sites_auth = bhs.load("authors")
-        probs_auth = bhs.kinds_probs(2e-3, 2e-3, 2e-3)
-
-        H_main = bsm.Machine(n_auth, ops_auth, sites_auth, probs_auth, max_nodes=300000)
+        H_main = bsm.Machine(n_big, ops_big, sites_big, probs_big, max_nodes=300000)
         D_main, end_n, end_fx, end_fz = _run_bsm_recording_end_state(
             H_main, 256, np.random.default_rng(17)
         )
         assert len(D_main["faulty"]) >= 100
-        store = bk.BranchStore(n_auth)
+        store = bk.BranchStore(n_big)
         try:
             max_p_err, max_s_err, mcnt = _replay_bsm_batch_on_cpp(
                 H_main, D_main, bqfe, store,
@@ -1436,8 +1193,8 @@ def test_t14c_bsm_differential_authors_and_random_circuits() -> None:
             store.close()
 
         # Small-cap (max_nodes=50) multi-batch pass forcing memo resets in bsm & clear() in C++
-        H_cap = bsm.Machine(n_auth, ops_auth, sites_auth, probs_auth, max_nodes=50)
-        store_cap = bk.BranchStore(n_auth)
+        H_cap = bsm.Machine(n_big, ops_big, sites_big, probs_big, max_nodes=50)
+        store_cap = bk.BranchStore(n_big)
         try:
             cap_rng = np.random.default_rng(29)
             for batch_i in range(3):
@@ -1460,7 +1217,7 @@ def test_t14c_bsm_differential_authors_and_random_circuits() -> None:
         for ci in range(20):
             n = int(rng.integers(3, 7))
             ops_r, sites_r = _make_random_bsm_circuit(rng, n)
-            probs_r = bhs.kinds_probs(0.08, 0.08, 0.08)
+            probs_r = bsm.kinds_probs(0.08, 0.08, 0.08)
             H_r = bsm.Machine(n, ops_r, sites_r, probs_r, max_nodes=300000)
             D_r, en_r, efx_r, efz_r = _run_bsm_recording_end_state(
                 H_r, 12, np.random.default_rng(1000 + ci)
@@ -1482,7 +1239,7 @@ def test_t14c_bsm_differential_authors_and_random_circuits() -> None:
                     # Compare physical dense state F_bsm |node_bsm> against psi_dense
                     e_bsm = H_r.nodes[int(en_r[si])]
                     psi_bsm = e_bsm.dense().reshape(-1)
-                    psi_bsm = _FallbackOracle.dense_pauli_big(
+                    psi_bsm = _DenseOps.dense_pauli_big(
                         psi_bsm, n, int(efx_r[si]), int(efz_r[si]),
                         _herm_kappa(int(efx_r[si]), int(efz_r[si]), False),
                     )
@@ -1494,17 +1251,33 @@ def test_t14c_bsm_differential_authors_and_random_circuits() -> None:
         assert bk.BranchStore.live_stores() == 0
 
 
-def test_t14_fallback_oracle_exercised_when_ref_absent(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Exercise the fallback oracle via monkeypatched absent path so it never rots."""
-    monkeypatch.setattr(
-        sys.modules[__name__], "_MAGIC_REF_DIR", tmp_path / "nonexistent_magic_ref"
-    )
-    test_magic_ref_available_when_dir_present()
-    test_t14a_bqfe_differential_small_and_multiword()
-    test_t14b_mfe_differential_clifford_split_resolve_and_qturns()
-    test_t14c_bsm_differential_authors_and_random_circuits()
+def test_t14c_optional_authors_circuit_env_replay() -> None:
+    """Optional replay of the authors' circuit when `STIMSIDE_AUTHORS_CIRCUIT` is set in env."""
+    env_path = os.environ.get("STIMSIDE_AUTHORS_CIRCUIT", "").strip()
+    if not env_path:
+        pytest.skip("Set STIMSIDE_AUTHORS_CIRCUIT=/path/to/w2m_p1e3.stim to run authors' circuit replay")
+    import stim as _stim
+    from stimside import MagicsideSimulator
+    from stimside._magic.plan import compile_direct
+    from stimside._magic.trajectory import run_direct
+
+    circ = _stim.Circuit.from_file(env_path)
+    sim = MagicsideSimulator(circ, batch_size=16, seed=42, _engine="branches", _probe=False)
+    sim._enable_branch_trace(True)
+    sim.run()
+    tr = sim._get_branch_trace()
+    assert tr is not None
+    recs = sim.get_final_measurement_records()
+    plan = compile_direct(circ)
+    for s in range(16):
+        shot_tr = tr.for_shot(s)
+        res = run_direct(
+            plan,
+            pauli_noise_trace=shot_tr["pauli_noise_trace"],
+            reset_outcomes=shot_tr["reset_outcomes"],
+            requested_quantum_outcomes=shot_tr["requested_quantum_outcomes"],
+        )
+        assert np.array_equal(res.measurements, recs[s])
 
 
 # =============================================================================================
@@ -4021,7 +3794,7 @@ def test_cpp_batch_spill_boundaries_fk_heap_dedup_and_shot_idx() -> None:
             vec_ref = st.node_dense(base_nid, "big")
             for j, m in enumerate(z_masks):
                 k_eff = 2 if (fx_val and (m & 1)) else 0
-                vec_ref = _FallbackOracle.dense_turn_big(vec_ref, n, 0, m, k_eff, int(ax_e[j]))
+                vec_ref = _DenseOps.dense_turn_big(vec_ref, n, 0, m, k_eff, int(ax_e[j]))
             vec_got = st.node_dense(int(nodes[s_idx]), "big")
             assert _phase_aligned_diff(vec_got, vec_ref) < 1e-12
 
