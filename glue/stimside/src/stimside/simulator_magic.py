@@ -48,6 +48,10 @@ from stimside._magic.gates import (
     merge_and_validate_fault_channels, parse_clifford_fault_instruction,
 )
 from stimside._magic.plan import DirectPlan, SelectorPlan, compile_direct, compile_open_block, compile_selector
+from stimside._magic.sparse_noise import (
+    NoiseBlock, SparseExecPlan, compile_block_pulled_back, compile_sparse_exec_plan,
+    cond_cdf_for_channel, sample_noise_block, sample_sparse_positions,
+)
 from stimside._magic.statevector import extract_data_expansion, reconstruct_statevector
 from stimside._magic.trajectory import prepare_run_maps, run_direct, run_selector
 from stimside._magic.phase_qfe import (
@@ -61,7 +65,10 @@ from stimside._magic.query import (
 )
 from stimside.op_handlers.abstract_op_handler import CompiledOpHandler, OpHandler, _TrivialCompiledOpHandler
 from stimside.op_handlers.seam import SyncRngs
-from stimside.op_handlers.leakage_handlers.leakage_uint8_magic import LeakageUint8Magic, _strip_circuit_for_noiseless_ref
+from stimside.op_handlers.leakage_handlers.leakage_uint8_coset import CompiledLeakageUint8Coset
+from stimside.op_handlers.leakage_handlers.leakage_uint8_magic import (
+    CompiledLeakageUint8Magic, LeakageUint8Magic, _strip_circuit_for_noiseless_ref,
+)
 from stimside.op_handlers.leakage_handlers.tag_registry import MAGIC_TAGS as _MAGIC_TAGS, validate_magic_op
 from stimside.util.bitwords import (
     first_set_bit_in_words, unit_bit_words, word_dot_parity, words_any_nonzero,
@@ -688,6 +695,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         self._branch_shot_hist: dict[int, int] | None = None
         self._branch_faults_realized: dict[str, int] | None = None
         self._branch_record_trace: bool = False
+        self._sparse_exec_plans: dict[str, SparseExecPlan] = {}
         self.clear()
 
     def _want_branch_engine(self) -> bool:
@@ -950,10 +958,201 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
     def get_current_circuit_time(self) -> int:
         return self._circuit_time
 
+    def _use_sparse_noise(self) -> bool:
+        return not self.sync_tableside_rng and (self._branch_batch is not None or self._lockstep)
+
+    def _sparse_handler_mode(
+        self,
+    ) -> Literal["trivial", "leak_uc_fast", "leak_uc", "leak_nouc"] | None:
+        if self._has_trivial_handler:
+            return "trivial"
+        h = self._compiled_op_handler
+        if type(h) in (CompiledLeakageUint8Coset, CompiledLeakageUint8Magic):
+            assert isinstance(h, CompiledLeakageUint8Coset)
+            if any(op.tag == "" for op in h.claimed_ops_keys):
+                return None
+            if not h.unconditional_condition_on_U:
+                return "leak_nouc"
+            return "leak_uc_fast" if h._fast_1q else "leak_uc"
+        return None
+
+    def _get_sparse_exec_plan(self) -> tuple[str, SparseExecPlan] | None:
+        mode = self._sparse_handler_mode()
+        if mode is None:
+            return None
+        plan = self._sparse_exec_plans.get(mode)
+        if plan is None:
+            plan = compile_sparse_exec_plan(
+                self._unrolled_ops, frozenset(self._prog_faults.keys()), mode
+            )
+            self._sparse_exec_plans[mode] = plan
+        return mode, plan
+
+    def _exec_noise_block(self, mode: str, block: NoiseBlock) -> None:
+        self._current_op = None
+        leak_state: NDArray[np.uint8] | None = None
+        if block.has_cond:
+            h = self._compiled_op_handler
+            assert isinstance(h, CompiledLeakageUint8Coset)
+            h._ensure_batch_size(self.batch_size)
+            leak_state = h._state
+        hit_shots, hit_outs, last_corr_shots = sample_noise_block(
+            block, self.np_rng, self.batch_size, leak_state
+        )
+        if block.has_corr:
+            self._corr_occurred.fill(False)
+            if last_corr_shots is not None and last_corr_shots.size:
+                self._corr_occurred[last_corr_shots] = True
+
+        bb = self._branch_batch
+        if bb is not None:
+            trace = bb.trace
+            if trace is not None and block.n_trace_slots > 0:
+                if hit_shots.size == 0:
+                    trace.record_noise_zeros(block.n_trace_slots)
+                else:
+                    ch_mat = np.zeros((block.n_trace_slots, self.batch_size), dtype=np.int32)
+                    ch_mat[block.out_trace_slot[hit_outs], hit_shots] = block.out_trace_val[hit_outs]
+                    for sl in range(block.n_trace_slots):
+                        trace.record_noise(ch_mat[sl])
+            entry_fid = bb.frame_id
+            compiled_here = False
+
+            def _compile_block() -> tuple[NDArray[np.uint64], NDArray[np.uint64], int]:
+                nonlocal compiled_here
+                compiled_here = True
+                px, pz = compile_block_pulled_back(bb.U, bb.nw, block)
+                fid = entry_fid
+                for step in block.unit_steps:
+                    if step[0] == "U":
+                        canon, grps = step[1], step[2]
+                        for g in grps:
+                            fid = bb.store.advance_frame(fid, ("U", canon, g))
+                    else:
+                        grps, dag = step[1], step[2]
+                        for terms_t, inv in grps:
+                            fid = bb.store.advance_frame(fid, ("SPP", terms_t, inv, dag))
+                return px, pz, fid
+
+            _, (out_px, out_pz, end_fid) = bb.store.get_or_compile_event(
+                (entry_fid, "NOISE_BLOCK", mode, block.block_id), _compile_block
+            )
+            if not compiled_here:
+                U = bb.U
+                for step in block.unit_steps:
+                    if step[0] == "U":
+                        canon, grps = step[1], step[2]
+                        for g in grps:
+                            U.do_unitary(canon, g)
+                    else:
+                        grps, dag = step[1], step[2]
+                        for terms_t, inv in grps:
+                            U.do_spp(terms_t, negate=inv, dag=dag)
+            bb.frame_id = end_fid
+            if hit_shots.size:
+                np.bitwise_xor.at(bb.fx, hit_shots, out_px[hit_outs])
+                np.bitwise_xor.at(bb.fz, hit_shots, out_pz[hit_outs])
+                bb.faults_realized["pauli_faults"] += int(block.out_weight[hit_outs].sum())
+            self._circuit_time = block.end_idx
+            return
+
+        # Term engine in lockstep mode: apply exact same sampled hits in order.
+        if hit_shots.size == 0:
+            for step in block.unit_steps:
+                if step[0] == "U":
+                    canon, grps = step[1], step[2]
+                    for g in grps:
+                        self._do_unitary_ref(canon, g)
+                else:
+                    grps, dag = step[1], step[2]
+                    for terms_t, inv in grps:
+                        self._do_spp_ref(terms_t, inv, dag)
+            self._circuit_time = block.end_idx
+            return
+
+        self._flush_magic()
+        by_out: dict[int, list[int]] = {}
+        for o_i, s_i in zip(hit_outs.tolist(), hit_shots.tolist()):
+            by_out.setdefault(o_i, []).append(s_i)
+        mask_buf = np.zeros(self.batch_size, dtype=np.bool_)
+
+        def _apply_terms(terms_p: list[tuple[int, str]], shots_l: list[int]) -> None:
+            if not terms_p:
+                return
+            mask_buf.fill(False)
+            mask_buf[shots_l] = True
+            self._apply_axis_to_shots(self._compile_axis(terms_p), mask_buf)
+
+        for step in block.compile_ops:
+            sk = step[0]
+            if sk == "U":
+                canon, grps = step[1], step[2]
+                for g in grps:
+                    self._do_unitary_ref(canon, g)
+            elif sk == "SPP":
+                grps, dag = step[1], step[2]
+                for terms_t, inv in grps:
+                    self._do_spp_ref(terms_t, inv, dag)
+            elif sk == "PF":
+                base, q, do_x, do_z = step[1], step[2], step[3], step[4]
+                shots_l = by_out.get(base)
+                if shots_l is not None:
+                    pch = "Y" if (do_x and do_z) else ("X" if do_x else "Z")
+                    _apply_terms([(q, pch)], shots_l)
+            elif sk == "P1":
+                base, q = step[1], step[2]
+                for k_p, pch in enumerate(("X", "Y", "Z")):
+                    shots_l = by_out.get(base + k_p)
+                    if shots_l is not None:
+                        _apply_terms([(q, pch)], shots_l)
+            elif sk == "P2":
+                base, q0, q1 = step[1], step[2], step[3]
+                for k_p in range(15):
+                    shots_l = by_out.get(base + k_p)
+                    if shots_l is None:
+                        continue
+                    p2 = PAULI_2Q_ORDER[k_p]
+                    if q0 == q1:
+                        ix = int(p2[0] in ("X", "Y")) ^ int(p2[1] in ("X", "Y"))
+                        iz = int(p2[0] in ("Z", "Y")) ^ int(p2[1] in ("Z", "Y"))
+                        if ix or iz:
+                            _apply_terms([(q0, "Y" if (ix and iz) else ("X" if ix else "Z"))], shots_l)
+                    else:
+                        terms_2 = []
+                        if p2[0] != "I":
+                            terms_2.append((q0, p2[0]))
+                        if p2[1] != "I":
+                            terms_2.append((q1, p2[1]))
+                        _apply_terms(terms_2, shots_l)
+            elif sk == "CORR":
+                base, br_terms = step[1], step[2]
+                for k_p, terms_c in enumerate(br_terms):
+                    shots_l = by_out.get(base + k_p)
+                    if shots_l is not None and terms_c:
+                        terms_p = [
+                            (q, "Y" if (ix and iz) else ("X" if ix else "Z"))
+                            for q, ix, iz in terms_c
+                        ]
+                        _apply_terms(terms_p, shots_l)
+        self._circuit_time = block.end_idx
+
     def _exec_circuit_body(self) -> None:
         if self.circuit == self._circuit_snap:
-            for op in self._unrolled_ops:
-                self._do_instruction(op)
+            plan_info = self._get_sparse_exec_plan() if self._use_sparse_noise() else None
+            if plan_info is not None:
+                mode, plan = plan_info
+                n_ops = len(self._unrolled_ops)
+                for step_kind, payload in plan.steps:
+                    if step_kind == "OP":
+                        self._do_instruction(payload[1])
+                    else:
+                        self._exec_noise_block(mode, payload)
+                        if payload.end_idx == n_ops and n_ops in self._prog_faults:
+                            for slot_idx, ch in self._prog_faults[n_ops]:
+                                self._fire_fault_channel_live(slot_idx, ch)
+            else:
+                for op in self._unrolled_ops:
+                    self._do_instruction(op)
         else:
             self._do(self.circuit)
         if len(self._unrolled_ops) == 0 and 0 in self._prog_faults:
@@ -1002,6 +1201,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         ps._bitgen_cache = None
         ps._probe_done = True
         ps._probe_enabled = False
+        ps._sparse_exec_plans = dict(self._sparse_exec_plans)
         return ps
 
     def _reset_probe_batch_state(self, *, restore_trace: bool) -> None:
@@ -1604,6 +1804,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         new._unleaked_to_leaked_events = [list(ev) for ev in self._unleaked_to_leaked_events]
         new._leakage_events = [list(ev) for ev in self._leakage_events]
         new._ref_sample_cache = dict(self._ref_sample_cache)
+        new._sparse_exec_plans = dict(self._sparse_exec_plans)
         if self._shot_np_rngs is not None:
             new._shot_np_rngs = [copy.deepcopy(r) for r in self._shot_np_rngs]
             new.np_rng = (
@@ -2528,66 +2729,79 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         self, cname: str, op: stim.CircuitInstruction, args: list[float],
         condition_met_mask: NDArray[np.bool_] | None,
     ) -> None:
-        p_c, raw_t = args[0] if args else 0.0, op.targets_copy()
+        p_c, raw_t = float(args[0]) if args else 0.0, op.targets_copy()
         bb = self._branch_batch
-        if bb is not None and self._tab_rngs is None:
-            trace = bb.trace
+        if self._use_sparse_noise():
+            trace = None if bb is None else bb.trace
             if p_c <= 0.0:
                 if cname != "ELSE_CORRELATED_ERROR":
                     self._corr_occurred.fill(False)
                 if trace is not None:
                     trace.record_noise_zeros(1)
                 return
-            u = self.np_rng.random(self.batch_size)
+            hit_shots = sample_sparse_positions(self.np_rng, self.batch_size, p_c)
             if cname != "ELSE_CORRELATED_ERROR":
-                occ = u < p_c
-                self._corr_occurred[:] = occ
+                self._corr_occurred.fill(False)
+                if hit_shots.size:
+                    self._corr_occurred[hit_shots] = True
+                occ_shots = hit_shots
+            elif hit_shots.size:
+                occ_shots = hit_shots[~self._corr_occurred[hit_shots]]
+                if occ_shots.size:
+                    self._corr_occurred[occ_shots] = True
             else:
-                occ = (~self._corr_occurred) & (u < p_c)
-                self._corr_occurred |= occ
+                occ_shots = hit_shots
             if trace is not None:
-                trace.record_noise(occ.astype(np.int32))
-            if not np.any(occ):
+                ch = np.zeros(self.batch_size, dtype=np.int32)
+                if occ_shots.size:
+                    ch[occ_shots] = 1
+                trace.record_noise(ch)
+            if occ_shots.size == 0:
                 return
-            if condition_met_mask is None and trace is None:
-                seen_q: set[int] = set()
-                distinct = True
-                px = np.zeros(bb.nw, dtype=np.uint64)
-                pz = np.zeros(bb.nw, dtype=np.uint64)
-                n_nonid = 0
-                U = bb.U
+            if bb is not None and condition_met_mask is None:
+                x_set: set[int] = set()
+                z_set: set[int] = set()
                 for gt in raw_t:
                     if gt.qubit_value is None:
                         continue
                     q = int(gt.qubit_value)
-                    if q in seen_q or q >= bb.n_qubits:
-                        distinct = False
-                        break
-                    is_x = gt.is_x_target or gt.is_y_target
-                    is_z = gt.is_z_target or gt.is_y_target
-                    if is_x or is_z:
-                        seen_q.add(q)
-                        n_nonid += 1
-                        if is_x:
-                            px ^= U.x2x[q]
-                            pz ^= U.x2z[q]
-                        if is_z:
-                            px ^= U.z2x[q]
-                            pz ^= U.z2z[q]
-                if distinct:
-                    shots = np.flatnonzero(occ)
-                    bb.apply_pauli_words_masked(px, pz, shots, fault_count=int(shots.size) * n_nonid)
+                    if gt.is_x_target or gt.is_y_target:
+                        x_set.symmetric_difference_update((q,))
+                    if gt.is_z_target or gt.is_y_target:
+                        z_set.symmetric_difference_update((q,))
+                all_q = x_set | z_set
+                if all_q and all(q < bb.n_qubits for q in all_q):
+                    px = np.zeros(bb.nw, dtype=np.uint64)
+                    pz = np.zeros(bb.nw, dtype=np.uint64)
+                    U = bb.U
+                    for q in x_set:
+                        px ^= U.x2x[q]
+                        pz ^= U.x2z[q]
+                    for q in z_set:
+                        px ^= U.z2x[q]
+                        pz ^= U.z2z[q]
+                    bb.apply_pauli_words_masked(
+                        px, pz, occ_shots, fault_count=int(occ_shots.size) * len(all_q)
+                    )
+                    return
+                if not all_q:
                     return
             xm = np.zeros((self._eff_nq, self.batch_size), dtype=np.bool_)
             zm = np.zeros((self._eff_nq, self.batch_size), dtype=np.bool_)
             for t_idx, gt in enumerate(raw_t):
                 if gt.qubit_value is None:
                     continue
-                hit = occ if condition_met_mask is None else (occ & condition_met_mask[t_idx])
+                s_sub = (
+                    occ_shots if condition_met_mask is None
+                    else occ_shots[condition_met_mask[t_idx, occ_shots]]
+                )
+                if s_sub.size == 0:
+                    continue
+                q = int(gt.qubit_value)
                 if gt.is_x_target or gt.is_y_target:
-                    xm[int(gt.qubit_value)] ^= hit
+                    xm[q, s_sub] ^= True
                 if gt.is_z_target or gt.is_y_target:
-                    zm[int(gt.qubit_value)] ^= hit
+                    zm[q, s_sub] ^= True
             self._apply_pauli_masks_xz(xm, zm)
             return
 
@@ -2635,11 +2849,12 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         if not raw:
             return
         arity = 2 if cname in ("DEPOLARIZE2", "PAULI_CHANNEL_2") else 1
+        n_grp = len(raw) // arity
         bb = self._branch_batch
         trace = None if bb is None else bb.trace
         if not any(p > 0.0 for p in args):
             if trace is not None:
-                trace.record_noise_zeros(len(raw) // arity)
+                trace.record_noise_zeros(n_grp)
             return
         if self._tab_rngs is not None:
             self._sample_pauli_noise_via_tab_rng(
@@ -2647,22 +2862,101 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                 conditioned_targets_per_shot(raw, arity, self.batch_size, condition_met_mask), args,
             )
             return
-        u = self.np_rng.random((len(raw) // arity, self.batch_size))
+        if self._use_sparse_noise():
+            B = self.batch_size
+            cond_edges: NDArray[np.float64] | None = None
+            if cname in ("X_ERROR", "Y_ERROR", "Z_ERROR"):
+                p_fire, n_out = args[0], 1
+            elif cname == "DEPOLARIZE1":
+                p_fire, n_out = args[0], 3
+            elif cname == "DEPOLARIZE2":
+                p_fire, n_out = args[0], 15
+            elif cname == "PAULI_CHANNEL_1":
+                p_fire, cond_edges = cond_cdf_for_channel((args[0], args[1], args[2]))
+                n_out = 3
+            else:
+                p_fire, cond_edges = cond_cdf_for_channel(tuple(args[:15]))
+                n_out = 15
+            pos = sample_sparse_positions(self.np_rng, n_grp * B, p_fire)
+            if pos.size == 0:
+                if trace is not None:
+                    trace.record_noise_zeros(n_grp)
+                return
+            gs, ss = pos // B, pos % B
+            idx_s: NDArray[np.intp] | None = None
+            if n_out > 1:
+                if cond_edges is None:
+                    idx_s = self.np_rng.integers(0, n_out, size=pos.size)
+                else:
+                    idx_s = np.searchsorted(cond_edges, self.np_rng.random(pos.size), side="right")
+                    np.minimum(idx_s, n_out - 1, out=idx_s)
+            if condition_met_mask is not None:
+                keep = condition_met_mask[gs, ss]
+                if not bool(keep.all()):
+                    gs, ss = gs[keep], ss[keep]
+                    if idx_s is not None:
+                        idx_s = idx_s[keep]
+                    if gs.size == 0:
+                        if trace is not None:
+                            trace.record_noise_zeros(n_grp)
+                        return
+            if trace is not None:
+                ch_mat = np.zeros((n_grp, B), dtype=np.int32)
+                ch_mat[gs, ss] = 1 if idx_s is None else (idx_s.astype(np.int32) + 1)
+                for g_i in range(n_grp):
+                    trace.record_noise(ch_mat[g_i])
+            raw_arr = np.asarray(raw, dtype=np.intp)
+            if bb is not None:
+                if n_out == 1:
+                    bb.apply_pauli_sparse_fixed(
+                        raw_arr[gs], ss, cname != "Z_ERROR", cname != "X_ERROR", is_fault=True
+                    )
+                elif arity == 1:
+                    assert idx_s is not None
+                    bb.apply_pauli_sparse_1q(
+                        raw_arr[gs], ss, _LUT_1Q_X[idx_s], _LUT_1Q_Z[idx_s], is_fault=True
+                    )
+                else:
+                    assert idx_s is not None
+                    bb.apply_pauli_sparse_2q(
+                        raw_arr[2 * gs], raw_arr[2 * gs + 1], ss,
+                        _LUT_2Q_X0[idx_s], _LUT_2Q_Z0[idx_s],
+                        _LUT_2Q_X1[idx_s], _LUT_2Q_Z1[idx_s],
+                        is_fault=True,
+                    )
+                return
+            xm = np.zeros((self._eff_nq, B), dtype=np.bool_)
+            zm = np.zeros((self._eff_nq, B), dtype=np.bool_)
+            if n_out == 1:
+                if cname != "Z_ERROR":
+                    np.logical_xor.at(xm, (raw_arr[gs], ss), True)
+                if cname != "X_ERROR":
+                    np.logical_xor.at(zm, (raw_arr[gs], ss), True)
+            elif arity == 1:
+                assert idx_s is not None
+                x_b, z_b = _LUT_1Q_X[idx_s], _LUT_1Q_Z[idx_s]
+                if bool(x_b.any()):
+                    np.logical_xor.at(xm, (raw_arr[gs[x_b]], ss[x_b]), True)
+                if bool(z_b.any()):
+                    np.logical_xor.at(zm, (raw_arr[gs[z_b]], ss[z_b]), True)
+            else:
+                assert idx_s is not None
+                q0s, q1s = raw_arr[2 * gs], raw_arr[2 * gs + 1]
+                for qs_k, bits_k, dst in (
+                    (q0s, _LUT_2Q_X0[idx_s], xm), (q0s, _LUT_2Q_Z0[idx_s], zm),
+                    (q1s, _LUT_2Q_X1[idx_s], xm), (q1s, _LUT_2Q_Z1[idx_s], zm),
+                ):
+                    if bool(bits_k.any()):
+                        np.logical_xor.at(dst, (qs_k[bits_k], ss[bits_k]), True)
+            self._apply_pauli_masks_xz(xm, zm)
+            return
+
+        u = self.np_rng.random((n_grp, self.batch_size))
         if condition_met_mask is not None:
             u = np.where(condition_met_mask, u, 2.0)
         if cname in ("X_ERROR", "Y_ERROR", "Z_ERROR"):
             hit = u < args[0]
-            if trace is not None:
-                for g_i in range(hit.shape[0]):
-                    trace.record_noise(hit[g_i].astype(np.int32))
             if not np.any(hit):
-                return
-            if bb is not None and len(set(raw)) == len(raw):
-                gs, ss = np.nonzero(hit)
-                raw_arr = np.asarray(raw, dtype=np.intp)
-                bb.apply_pauli_sparse_fixed(
-                    raw_arr[gs], ss, cname != "Z_ERROR", cname != "X_ERROR", is_fault=True
-                )
                 return
             xm = np.zeros((self._eff_nq, self.batch_size), dtype=np.bool_)
             zm = np.zeros((self._eff_nq, self.batch_size), dtype=np.bool_)
@@ -2675,38 +2969,8 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                     zm[q] ^= hit[g_i]
         else:
             edges = _pauli_noise_table(cname, tuple(args))
-            if bb is not None:
-                hit_fast = u < edges[-1]
-                if not np.any(hit_fast):
-                    if trace is not None:
-                        trace.record_noise_zeros(hit_fast.shape[0])
-                    return
-                if len(set(raw)) == len(raw):
-                    gs, ss = np.nonzero(hit_fast)
-                    idx_s = np.searchsorted(edges, u[gs, ss], side="right")
-                    if trace is not None:
-                        ch_mat = np.zeros(hit_fast.shape, dtype=np.int32)
-                        ch_mat[gs, ss] = idx_s.astype(np.int32) + 1
-                        for g_i in range(hit_fast.shape[0]):
-                            trace.record_noise(ch_mat[g_i])
-                    raw_arr = np.asarray(raw, dtype=np.intp)
-                    if arity == 1:
-                        bb.apply_pauli_sparse_1q(
-                            raw_arr[gs], ss, _LUT_1Q_X[idx_s], _LUT_1Q_Z[idx_s], is_fault=True
-                        )
-                    else:
-                        bb.apply_pauli_sparse_2q(
-                            raw_arr[2 * gs], raw_arr[2 * gs + 1], ss,
-                            _LUT_2Q_X0[idx_s], _LUT_2Q_Z0[idx_s],
-                            _LUT_2Q_X1[idx_s], _LUT_2Q_Z1[idx_s],
-                            is_fault=True,
-                        )
-                    return
             idx = np.searchsorted(edges, u, side="right")
             hit = idx < edges.size
-            if trace is not None:
-                for g_i in range(hit.shape[0]):
-                    trace.record_noise(np.where(hit[g_i], idx[g_i] + 1, 0).astype(np.int32))
             if not np.any(hit):
                 return
             xm = np.zeros((self._eff_nq, self.batch_size), dtype=np.bool_)

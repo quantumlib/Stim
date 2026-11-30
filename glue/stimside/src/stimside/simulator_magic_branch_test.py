@@ -1660,47 +1660,47 @@ def test_v6_noiseless_rotated_surface_code_d5_d7_d9() -> None:
 
 def test_v7_replay_run_direct_production_sparse_noise_and_xmem_t(monkeypatch: pytest.MonkeyPatch) -> None:
     """V7: Trace runs the production sparse Pauli-noise path and replays exactly through `run_direct`."""
-    sparse_hits = {"fixed": 0, "1q": 0, "2q": 0}
-    orig_fixed = bb.BranchBatch.apply_pauli_sparse_fixed
-    orig_1q = bb.BranchBatch.apply_pauli_sparse_1q
-    orig_2q = bb.BranchBatch.apply_pauli_sparse_2q
+    calls = {"blocks": 0, "dense": 0}
+    orig_block = sm.MagicsideSimulator._exec_noise_block
+    orig_dense = bb.BranchBatch.apply_pauli_masks_xz
 
-    def _wrap_fixed(self, *a, **kw):
-        sparse_hits["fixed"] += 1
-        return orig_fixed(self, *a, **kw)
+    def _wrap_block(self, *a, **kw):
+        calls["blocks"] += 1
+        return orig_block(self, *a, **kw)
 
-    def _wrap_1q(self, *a, **kw):
-        sparse_hits["1q"] += 1
-        return orig_1q(self, *a, **kw)
+    def _wrap_dense(self, *a, **kw):
+        calls["dense"] += 1
+        return orig_dense(self, *a, **kw)
 
-    def _wrap_2q(self, *a, **kw):
-        sparse_hits["2q"] += 1
-        return orig_2q(self, *a, **kw)
+    monkeypatch.setattr(sm.MagicsideSimulator, "_exec_noise_block", _wrap_block)
+    monkeypatch.setattr(bb.BranchBatch, "apply_pauli_masks_xz", _wrap_dense)
 
-    monkeypatch.setattr(bb.BranchBatch, "apply_pauli_sparse_fixed", _wrap_fixed)
-    monkeypatch.setattr(bb.BranchBatch, "apply_pauli_sparse_1q", _wrap_1q)
-    monkeypatch.setattr(bb.BranchBatch, "apply_pauli_sparse_2q", _wrap_2q)
-
-    # 1. Mixed sparse noise circuit with X/Y/Z, DEPOLARIZE1/2, PAULI_CHANNEL_1/2, T, CCZ.
+    # 1. Mixed sparse noise circuit with X/Y/Z, DEPOLARIZE1/2, PAULI_CHANNEL_1/2, E/ELSE, T, CCZ.
     circ_mix = stim.Circuit(
         """
         R 0 1 2 3
         H 0 1 2 3
         X_ERROR(0.25) 0 1
         DEPOLARIZE1(0.25) 0 1 2 3
-        PAULI_CHANNEL_1(0.1, 0.1, 0.1) 2 3
+        PAULI_CHANNEL_1(0.1, 0.05, 0.15) 2 3
+        E(0.1) X0 Y1
+        ELSE_CORRELATED_ERROR(0.2) Z1 X2
         I[T] 0 1
         CX 0 1 2 3
         DEPOLARIZE2(0.25) 0 1 2 3
+        PAULI_CHANNEL_2(0.02,0,0.03,0,0.04,0,0,0,0.01,0,0,0.05,0,0,0.05) 0 2 1 3
         I[CCZ] 0 1 2
         H 0 1 2 3
         M 0 1 2 3
         """
     )
+    sim_ref = MagicsideSimulator(circ_mix, batch_size=32, seed=701, _engine="branches", _probe=False)
+    sim_ref.run()
     sim_mix = MagicsideSimulator(circ_mix, batch_size=32, seed=701, _engine="branches", _probe=False)
     sim_mix._enable_branch_trace(True)
     sim_mix.run()
-    assert sparse_hits["fixed"] > 0 and sparse_hits["1q"] > 0 and sparse_hits["2q"] > 0
+    assert calls["blocks"] > 0 and calls["dense"] == 0
+    assert np.array_equal(sim_mix.get_final_measurement_records(), sim_ref.get_final_measurement_records())
 
     tr_mix = sim_mix._get_branch_trace()
     assert tr_mix is not None
@@ -2293,3 +2293,218 @@ def test_v14_switch_works_without_seed() -> None:
     cnt = sim._branch_counters()
     assert cnt["switched_batches"] == 3
     assert cnt["engine_used"] == "branches"
+
+
+def test_v16_ip5_sparse_noise_lockstep_edge_cases_and_store_caps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """V16 (fast): sparse noise lockstep parity, PAULI_CHANNEL_1/2, E/ELSE, Layer A/B, and cap invariance."""
+    from stimside.op_handlers.abstract_op_handler import CompiledOpHandler
+
+    class _PassthroughHandler(CompiledOpHandler[Any]):
+        def clear(self) -> None:
+            pass
+
+        def handle_op(self, op: stim.CircuitInstruction, sss: Any) -> None:
+            sss._do_bare_instruction(op)
+
+    # 1. All Pauli channel kinds + merged Cliffords + E/ELSE with 0-prob entries + standalone ELSE + high/unit p.
+    circ_all = stim.Circuit("""
+        R 0 1 2 3
+        H 0 1 2 3
+        X_ERROR(0.05) 0 1 0
+        Y_ERROR(0.30) 2
+        Z_ERROR(1.0) 3
+        DEPOLARIZE1(0.08) 0 1 2 3
+        PAULI_CHANNEL_1(0.0, 0.12, 0.0) 0 1
+        PAULI_CHANNEL_1(0.05, 0.0, 0.15) 2 3
+        CX 0 1 2 3
+        SPP X0*Z1 !Y2*X3
+        DEPOLARIZE2(0.12) 0 1 2 3
+        PAULI_CHANNEL_2(0.02,0,0.03,0,0.04,0,0,0,0.01,0,0,0.05,0,0,0.05) 0 2 1 3
+        E(0.0) X0
+        ELSE_CORRELATED_ERROR(0.15) Y0 Z1
+        ELSE_CORRELATED_ERROR(0.0) X2
+        ELSE_CORRELATED_ERROR(0.25) Z2 X3
+        TICK
+        ELSE_CORRELATED_ERROR(0.5) X1 Y2
+        I[T] 0 1
+        I[CCZ] 0 1 2
+        H 0 1 2 3
+        M 0 1 2 3
+    """)
+    for label, handler_fn in (
+        ("trivial_block", lambda: None),
+        ("custom_layer_a", lambda: _PassthroughHandler()),
+    ):
+        sb = MagicsideSimulator(circ_all, compiled_op_handler=handler_fn(), batch_size=256, seed=1601, _engine="branches", _probe=False)
+        st = MagicsideSimulator(circ_all, compiled_op_handler=handler_fn(), batch_size=256, seed=1601, _engine="terms", _lockstep=True)
+        for k in range(3):
+            if k:
+                sb.clear()
+                st.clear()
+            sb.run()
+            st.run()
+            assert np.array_equal(
+                sb.get_final_measurement_records(), st.get_final_measurement_records()
+            ), f"V16 lockstep mismatch for {label} batch {k}"
+
+    # 2. Leakage handler modes (leak_uc_fast, leak_uc, leak_nouc) + tagged CONDITIONED_ON noise (Layer A).
+    circ_leak = stim.Circuit("""
+        R 0 1 2 3
+        H 0 1 2 3
+        I[LEAKAGE_TRANSITION_1: (0.15, U-->2)] 0 1 2 3
+        X_ERROR(0.2) 0 1
+        DEPOLARIZE1(0.2) 0 1 2 3
+        PAULI_CHANNEL_1(0.05, 0.1, 0.05) 0 2
+        DEPOLARIZE2(0.2) 0 1 2 3
+        PAULI_CHANNEL_2(0.03,0,0.02,0,0.05,0,0,0,0.04,0,0,0.01,0,0,0.05) 0 2 1 3
+        E(0.15) X0 Y1 Z2
+        ELSE_CORRELATED_ERROR(0.25) Z0 X2
+        X_ERROR[CONDITIONED_ON_SELF: U](0.25) 0 1
+        X_ERROR[CONDITIONED_ON_OTHER: U : 2 3](0.2) 0 1
+        I[CCZ] 0 1 2
+        CX 0 1 2 3
+        H 0 1 2 3
+        M[LEAKAGE_PROJECTION_Z: (0.0,0) (1.0,1) (0.5,2)] 0 1 2 3
+    """)
+    for fast_l, uc_u in ((True, True), (False, True), (False, False)):
+        hb = LeakageUint8Magic(fast_leakage=fast_l, unconditional_condition_on_U=uc_u)
+        ht = LeakageUint8Magic(fast_leakage=fast_l, unconditional_condition_on_U=uc_u)
+        sb = MagicsideSimulator(circ_leak, op_handler=hb, batch_size=256, seed=1602, _engine="branches", _probe=False)
+        st = MagicsideSimulator(circ_leak, op_handler=ht, batch_size=256, seed=1602, _engine="terms", _lockstep=True)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            for k in range(3):
+                if k:
+                    sb.clear()
+                    st.clear()
+                sb.run()
+                st.run()
+                assert np.array_equal(
+                    sb.get_final_measurement_records(), st.get_final_measurement_records()
+                ), f"V16 leak lockstep mismatch fast={fast_l} uc={uc_u} batch {k}"
+
+    # 3. Same-seed output bit-identical across store node caps default, 50, and 0.
+    digests = []
+    for cap in (bb._DEFAULT_STORE_MAX_NODES, 50, 0):
+        monkeypatch.setattr(sm, "_BRANCH_STORE_MAX_NODES", cap)
+        sim = MagicsideSimulator(circ_all, batch_size=128, seed=1603, _engine="branches", _probe=False)
+        rows = []
+        for k in range(4):
+            if k:
+                sim.clear()
+            sim.run()
+            rows.append(sim.get_final_measurement_records())
+        digests.append(np.vstack(rows))
+    assert np.array_equal(digests[0], digests[1])
+    assert np.array_equal(digests[0], digests[2])
+
+    # 4. Exact distribution check on asymmetric PAULI_CHANNEL_1 and PAULI_CHANNEL_2 (chi2 / z < 4).
+    circ_ch = stim.Circuit("""
+        R 0 1 2
+        H 0 1 2
+        PAULI_CHANNEL_1(0.03, 0.11, 0.06) 0
+        PAULI_CHANNEL_2(0.01,0.02,0.00,0.03,0.04,0.00,0.02,0.01,0.00,0.03,0.02,0.01,0.00,0.02,0.04) 1 2
+        I[CCZ] 0 1 2
+        H 0 1 2
+        M 0 1 2
+    """)
+    B, n_b = 4096, 8
+    sb = MagicsideSimulator(circ_ch, batch_size=B, seed=1604, _engine="branches", _probe=False)
+    st = MagicsideSimulator(circ_ch, batch_size=B, seed=1605, _engine="terms")
+    c_b = np.zeros(8, dtype=np.int64)
+    c_t = np.zeros(8, dtype=np.int64)
+    w = np.array([1, 2, 4], dtype=np.int64)
+    for k in range(n_b):
+        if k:
+            sb.clear()
+            st.clear()
+        sb.run()
+        st.run()
+        c_b += np.bincount(sb.get_final_measurement_records().astype(np.int64) @ w, minlength=8)
+        c_t += np.bincount(st.get_final_measurement_records().astype(np.int64) @ w, minlength=8)
+    n_tot = B * n_b
+    p_b = c_b / n_tot
+    p_t = c_t / n_tot
+    p_pool = (c_b + c_t) / (2.0 * n_tot)
+    se = np.sqrt(np.maximum(2.0 * p_pool * (1.0 - p_pool) / n_tot, 1e-12))
+    assert float(np.max(np.abs(p_b - p_t) / se)) < 4.0
+
+
+@pytest.mark.slow
+def test_v16_ip5_sparse_noise_pauli_channels_exact_dm() -> None:
+    """V16 (slow): dense density-matrix verification of sparse PAULI_CHANNEL_1, PAULI_CHANNEL_2, and E/ELSE."""
+    from stimside._magic.channels import PAULI_2Q_ORDER
+    # Exact density-matrix simulator for 3-qubit circuits with asymmetric PAULI_CHANNEL_1/2, E/ELSE, T, CCZ.
+    I2 = np.eye(2, dtype=np.complex128)
+    X2 = np.array([[0, 1], [1, 0]], dtype=np.complex128)
+    Y2 = np.array([[0, -1j], [1j, 0]], dtype=np.complex128)
+    Z2 = np.array([[1, 0], [0, -1]], dtype=np.complex128)
+    H2 = np.array([[1, 1], [1, -1]], dtype=np.complex128) / math.sqrt(2.0)
+    T2 = np.diag([1.0, np.exp(1j * math.pi / 4.0)])
+    P1_MATS = {"I": I2, "X": X2, "Y": Y2, "Z": Z2}
+
+    def kron3(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
+        return np.kron(np.kron(a, b), c)
+
+    def op3(p_map: dict[int, str]) -> np.ndarray:
+        return kron3(P1_MATS[p_map.get(0, "I")], P1_MATS[p_map.get(1, "I")], P1_MATS[p_map.get(2, "I")])
+
+    U_H = kron3(H2, H2, H2)
+    U_T0 = kron3(T2, I2, I2)
+    U_CCZ = np.diag([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, -1.0]).astype(np.complex128)
+    p1 = (0.04, 0.13, 0.08)
+    p2 = (0.01, 0.02, 0.0, 0.03, 0.05, 0.0, 0.01, 0.02, 0.0, 0.04, 0.01, 0.02, 0.0, 0.03, 0.06)
+    pe1, pe2 = 0.09, 0.15
+
+    # Evolve exact 8x8 density matrix: H 0 1 2; PAULI_CHANNEL_1 0; PAULI_CHANNEL_2 1 2; E/ELSE; T 0; CCZ 0 1 2; H 0 1 2; M 0 1 2
+    psi0 = np.zeros(8, dtype=np.complex128)
+    psi0[0] = 1.0
+    rho = np.outer(U_H @ psi0, (U_H @ psi0).conj())
+    # PAULI_CHANNEL_1 on q0
+    rho_n = (1.0 - sum(p1)) * rho
+    for pr, pch in zip(p1, ("X", "Y", "Z")):
+        u = op3({0: pch})
+        rho_n = rho_n + pr * (u @ rho @ u.conj().T)
+    rho = rho_n
+    # PAULI_CHANNEL_2 on (q1, q2)
+    rho_n = (1.0 - sum(p2)) * rho
+    for pr, pair in zip(p2, PAULI_2Q_ORDER):
+        if pr > 0.0:
+            u = op3({1: pair[0], 2: pair[1]})
+            rho_n = rho_n + pr * (u @ rho @ u.conj().T)
+    rho = rho_n
+    # E(pe1) X0 Z1; ELSE_CORRELATED_ERROR(pe2) Y1 X2
+    q1_p = pe1
+    q2_p = (1.0 - pe1) * pe2
+    u1, u2 = op3({0: "X", 1: "Z"}), op3({1: "Y", 2: "X"})
+    rho = (1.0 - q1_p - q2_p) * rho + q1_p * (u1 @ rho @ u1.conj().T) + q2_p * (u2 @ rho @ u2.conj().T)
+    U_tail = U_H @ U_CCZ @ U_T0
+    rho = U_tail @ rho @ U_tail.conj().T
+    exact_probs = np.real(np.diag(rho)).copy()
+    exact_probs /= exact_probs.sum()
+
+    p2_str = ",".join(str(x) for x in p2)
+    circ = stim.Circuit(f"""
+        R 0 1 2
+        H 0 1 2
+        PAULI_CHANNEL_1({p1[0]},{p1[1]},{p1[2]}) 0
+        PAULI_CHANNEL_2({p2_str}) 1 2
+        E({pe1}) X0 Z1
+        ELSE_CORRELATED_ERROR({pe2}) Y1 X2
+        I[T] 0
+        I[CCZ] 0 1 2
+        H 0 1 2
+        M 0 1 2
+    """)
+    B, n_b = 4096, 32  # 131,072 shots
+    sim = MagicsideSimulator(circ, batch_size=B, seed=1610, _engine="branches", _probe=False)
+    cnts = np.zeros(8, dtype=np.int64)
+    w = np.array([4, 2, 1], dtype=np.int64)  # big-endian matches kron3(q0, q1, q2)
+    for k in range(n_b):
+        if k:
+            sim.clear()
+        sim.run()
+        cnts += np.bincount(sim.get_final_measurement_records().astype(np.int64) @ w, minlength=8)
+    n_tot = B * n_b
+    z = (cnts / n_tot - exact_probs) / np.sqrt(exact_probs * (1.0 - exact_probs) / n_tot)
+    assert float(np.max(np.abs(z))) < 3.5, f"max |z|={np.max(np.abs(z)):.2f}, z={z}"
