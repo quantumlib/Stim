@@ -113,6 +113,7 @@ _BRANCH_STORE_MAX_BYTES: int = _BB_MAX_BYTES
 _DEFAULT_BRANCH_MAX_COMPONENTS: int = 256
 _DEFAULT_PROBE_WORK_LIMIT: int = 1_500_000
 _PROBE_TARGET_SHOTS: int = 1000
+_MAX_SWITCHED_BATCHES_BEFORE_STAY: int = 8
 
 
 class MagicsideEngineWarning(UserWarning):
@@ -583,7 +584,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         reference_sample: Sequence[int | bool] | NDArray[np.bool_] | None = None,
         record_unleaked_to_leaked: bool = False, record_leakage_events: bool = False,
         sync_tableside_rng: bool | None = False, atol: float = DEFAULT_ATOL,
-        _engine: str | None = None, _probe: bool = True,
+        _engine: str | None = None, _probe: bool = True, _lockstep: bool = False,
     ) -> None:
         if not isinstance(circuit, stim.Circuit):
             raise TypeError(f"Expected stim.Circuit, got {type(circuit)!r}")
@@ -597,6 +598,10 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         else:
             raise ValueError(f"Unsupported _engine={_engine!r}; expected 'terms', 'branches', or None")
         self._branch_switched_to_terms: bool = False
+        self._branch_fallback_batch_active: bool = False
+        self._branch_switch_warned: bool = False
+        self._branch_perm_warned: bool = False
+        self._lockstep: bool = bool(_lockstep)
         self._branch_requested: bool = self._want_branch_engine()
         self._probe_enabled: bool = bool(_probe)
         self._probe_done: bool = False
@@ -685,7 +690,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         self.clear()
 
     def _want_branch_engine(self) -> bool:
-        if self._branch_switched_to_terms:
+        if self._branch_switched_to_terms or self._branch_fallback_batch_active:
             return False
         if self._engine_override is not None:
             return self._engine_override == "branches"
@@ -908,11 +913,12 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             self._corr_occurred = np.zeros(self.batch_size, dtype=np.bool_)
             return
         self._branch_batch = None
-        self._branch_store = None
-        self._branch_store_token = None
-        self._branch_retired_counters = None
-        self._branch_shot_hist = None
-        self._branch_faults_realized = None
+        if not self._branch_fallback_batch_active:
+            self._branch_store = None
+            self._branch_store_token = None
+            self._branch_retired_counters = None
+            self._branch_shot_hist = None
+            self._branch_faults_realized = None
         self._live_ref_tab = (
             self._new_ref_tab() if _REF_MEMO_ENABLED else ReferenceCHPTableau(self._eff_nq)
         )
@@ -1159,6 +1165,97 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             self.np_rng.bit_generator.state = saved_rng_state
         self._started = True
 
+    def _finish_tripped_batch_on_terms(
+        self,
+        saved_bg_cls: type[Any],
+        saved_rng_state: Any,
+    ) -> None:
+        """Section 3.3: replay a tripped branch-mode batch on the term engine in lockstep mode."""
+        prefix_cols = [col.copy() for col in self._measurement_columns]
+        mc_cap = self._effective_branch_max_components()
+        last_b = 0
+        if self._branch_store is not None:
+            try:
+                _, last_b = self._branch_store.work_info()
+            except Exception:
+                last_b = 0
+        if self._branch_batch is not None and self._branch_batch.peak.size:
+            last_b = max(last_b, int(self._branch_batch.peak.max()))
+        instr_idx = int(self._circuit_time)
+        if self._current_op is not None:
+            instr_str = str(self._current_op)
+        elif instr_idx < len(self._unrolled_ops):
+            instr_str = str(self._unrolled_ops[instr_idx])
+        else:
+            instr_str = "<end>"
+
+        self._switched_batches += 1
+        if not self._branch_switch_warned:
+            self._branch_switch_warned = True
+            warnings.warn(
+                f"stabilizer-branch engine hit max_components={mc_cap} during sampling at "
+                f"instruction {instr_idx} ({instr_str}): observed {last_b} branches. "
+                f"Finishing this batch on the term engine in lockstep mode. "
+                f'Pass _engine="terms" or raise max_components to avoid switching.',
+                MagicsideEngineWarning,
+                stacklevel=3,
+            )
+
+        prev_lockstep = self._lockstep
+        self._branch_fallback_batch_active = True
+        self._lockstep = True
+        try:
+            self.clear()
+            if type(self.np_rng.bit_generator) is not saved_bg_cls:
+                self.np_rng = np.random.Generator(saved_bg_cls())
+            self.np_rng.bit_generator.state = copy.deepcopy(saved_rng_state)
+            self._bitgen_cache = None
+            self._started = True
+            self._exec_circuit_body()
+        except Exception:
+            self._branch_fallback_batch_active = False
+            self._lockstep = prev_lockstep
+            raise
+        finally:
+            self._branch_fallback_batch_active = False
+
+        # Verify every pre-trip measurement column matches bit for bit; never deliver on mismatch.
+        if len(self._measurement_columns) < len(prefix_cols):
+            self._lockstep = prev_lockstep
+            raise RuntimeError(
+                f"Lockstep prefix length mismatch during branch->terms batch switch: "
+                f"expected at least {len(prefix_cols)} columns, got {len(self._measurement_columns)}"
+            )
+        for j, col in enumerate(prefix_cols):
+            if not np.array_equal(col, self._measurement_columns[j]):
+                diff = np.flatnonzero(col != self._measurement_columns[j])
+                s0 = int(diff[0])
+                self._lockstep = prev_lockstep
+                raise RuntimeError(
+                    f"Lockstep prefix mismatch during branch->terms batch switch at "
+                    f"measurement column {j}, shot {s0} (branch={bool(col[s0])}, "
+                    f"terms={bool(self._measurement_columns[j][s0])})"
+                )
+
+        if self._switched_batches >= _MAX_SWITCHED_BATCHES_BEFORE_STAY:
+            if self._branch_store is not None:
+                self._branch_frozen_counters = self._live_branch_counters_dict()
+            self._branch_switched_to_terms = True
+            self._lockstep = True
+            self._branch_store = None
+            self._branch_store_token = None
+            if not self._branch_perm_warned:
+                self._branch_perm_warned = True
+                warnings.warn(
+                    f"stabilizer-branch engine switched {self._switched_batches} batches to the "
+                    f"term engine; staying on the term engine in lockstep mode for the remaining "
+                    f'batches. Pass _engine="terms" to avoid branch-mode overhead.',
+                    MagicsideEngineWarning,
+                    stacklevel=3,
+                )
+        else:
+            self._lockstep = prev_lockstep
+
     def run(self) -> list[np.ndarray] | None:
         """Execute the full circuit across all ``batch_size`` shots.
 
@@ -1179,6 +1276,13 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             self._run_compiled_query()
         elif can_use_compiled and (self.fault_mode == "SELECTOR" or self._norm_reals is not None):
             self._run_compiled_stream()
+        elif self._branch_batch is not None and not self._branch_raise_on_limit:
+            saved_bg_cls = type(self.np_rng.bit_generator)
+            saved_rng_state = copy.deepcopy(self.np_rng.bit_generator.state)
+            try:
+                self._exec_circuit_body()
+            except QueryBudgetExceededError:
+                self._finish_tripped_batch_on_terms(saved_bg_cls, saved_rng_state)
         else:
             self._exec_circuit_body()
         if self._branch_batch is not None:
@@ -1277,7 +1381,12 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                 else compile_direct(self.circuit, fault_channels=fc, ir=cached_ir)
             )
         plan = self._compiled_stream_plan
-        mc_cap = self.max_components if self.on_budget_exceeded == "raise" else None
+        mc_cap = (
+            self.max_components
+            if self.on_budget_exceeded == "raise"
+            and not (self._branch_requested and not self._branch_raise_on_limit)
+            else None
+        )
         recs = np.zeros((self.batch_size, plan.num_measurements), dtype=np.bool_)
         exps, tabs, sel_bits = [], [], []
         for s in range(self.batch_size):
@@ -1355,7 +1464,12 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             return
         recs = compile_open_block(self._pending_magic, n_qubits=self._eff_nq)
         self._pending_magic.clear()
-        mc_cap = self.max_components if self.on_budget_exceeded == "raise" else None
+        mc_cap = (
+            self.max_components
+            if self.on_budget_exceeded == "raise"
+            and not (self._branch_requested and not self._branch_raise_on_limit)
+            else None
+        )
         for rec in recs:
             assert isinstance(rec, CompiledOpenBlockRecord)
             if self._apply_block_in_engine(rec.block, mc_cap):
@@ -1451,13 +1565,14 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             else (self._cached_m2d[0].copy(), self._cached_m2d[1].copy())
         )
         new._log_branch_masses = self._log_branch_masses.copy()
-        if self._branch_batch is not None:
-            assert self._branch_store is not None
+        new._branch_fallback_batch_active = False
+        if self._branch_store is not None:
             new._branch_store = self._branch_store
             new._branch_store_token = _StoreOwnerToken()
             new._branch_store.register_owner(new._branch_store_token)
-            new._branch_batch = self._branch_batch.clone_for_copy()
-            new._log_branch_masses = new._branch_batch.log_mass
+            if self._branch_batch is not None:
+                new._branch_batch = self._branch_batch.clone_for_copy()
+                new._log_branch_masses = new._branch_batch.log_mass
             new._branch_retired_counters = (
                 None
                 if self._branch_retired_counters is None
@@ -2114,7 +2229,8 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         return fn, self._bitgen_cache[2]
 
     def _project_substep_engine(
-        self, store: LiveExpansions, rec: MeasurementRecord | ResetRecord
+        self, store: LiveExpansions, rec: MeasurementRecord | ResetRecord,
+        lock_u: NDArray[np.float64] | None = None, negate_cmp: bool = False,
     ) -> NDArray[np.bool_]:
         """Engine measurement substep: single-call batch path or general two-call path."""
         obs = store._owned_axis(rec.obs_axis)
@@ -2123,7 +2239,8 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             if isinstance(rec, ResetRecord) else None
         )
         if (
-            self._use_fast_glue and self._tab_rngs is None
+            lock_u is None
+            and self._use_fast_glue and self._tab_rngs is None
             and type(self.np_rng) is np.random.Generator
             and type(self.np_rng.bit_generator) in _STD_BITGENS
             and born_outcomes is _ORIG_BORN and MagicBatchEngine.measure_split is _ORIG_SPLIT
@@ -2154,14 +2271,19 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         shots = idx.tolist()
         sampler = (
             None
-            if self._tab_rngs is None
+            if self._tab_rngs is None or lock_u is not None
             else lambda i, p1: (
                 0 if p1 <= K1_CANCEL_REL_TOL
                 else 1 if p1 >= 1.0 - K1_CANCEL_REL_TOL
                 else self._sample_sync_born_bit(shots[i], p1)
             )
         )
-        out, z0, z1, chosen = born_outcomes(res, self.atol, self.np_rng, sampler)
+        if lock_u is not None:
+            out, z0, z1, chosen = born_outcomes(
+                res, self.atol, self.np_rng, None, uniforms=lock_u, negate_cmp=negate_cmp
+            )
+        else:
+            out, z0, z1, chosen = born_outcomes(res, self.atol, self.np_rng, sampler)
         fin = store.measure_finish(out, chosen, res)
         if fin.failure is not None and fin.phase == 1:  # nothing was committed or counted
             raise_factor_failure(fin.failure, self._eff_nq, self.atol)
@@ -2171,11 +2293,14 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             raise_factor_failure(fin.failure, self._eff_nq, self.atol)
         return m_shots
 
-    def _project_substep_batch(self, rec: MeasurementRecord | ResetRecord) -> NDArray[np.bool_]:
+    def _project_substep_batch(
+        self, rec: MeasurementRecord | ResetRecord, *, negate_cmp: bool = False
+    ) -> NDArray[np.bool_]:
         store = self._live_exps
+        lock_u = self.np_rng.random(self.batch_size) if self._lockstep else None
         axes = [rec.obs_axis] + ([rec.reset_kick_axis] if isinstance(rec, ResetRecord) else [])
         if isinstance(store, LiveExpansions) and all(store.axis_is_encodable(a) for a in axes):
-            return self._project_substep_engine(store, rec)
+            return self._project_substep_engine(store, rec, lock_u, negate_cmp)
         m_shots = np.zeros(self.batch_size, dtype=np.bool_)
         obs = rec.obs_axis
         idx: list[int] = []
@@ -2193,15 +2318,30 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             idx.append(b)
         if not idx:
             return m_shots
-        sampler = (
-            None
-            if self._tab_rngs is None
-            else lambda i, p1: (
-                0 if p1 <= K1_CANCEL_REL_TOL
-                else 1 if p1 >= 1.0 - K1_CANCEL_REL_TOL
-                else self._sample_sync_born_bit(idx[i], p1)
+        if lock_u is not None:
+            sampler = (
+                (lambda i, p1: (
+                    0 if p1 <= K1_CANCEL_REL_TOL
+                    else 1 if p1 >= 1.0 - K1_CANCEL_REL_TOL
+                    else int(lock_u[idx[i]] >= 1.0 - p1)
+                ))
+                if negate_cmp
+                else (lambda i, p1: (
+                    0 if p1 <= K1_CANCEL_REL_TOL
+                    else 1 if p1 >= 1.0 - K1_CANCEL_REL_TOL
+                    else int(lock_u[idx[i]] < p1)
+                ))
             )
-        )
+        else:
+            sampler = (
+                None
+                if self._tab_rngs is None
+                else lambda i, p1: (
+                    0 if p1 <= K1_CANCEL_REL_TOL
+                    else 1 if p1 >= 1.0 - K1_CANCEL_REL_TOL
+                    else self._sample_sync_born_bit(idx[i], p1)
+                )
+            )
         out, z0, z1, posts = measure_expansions_batch(
             [self._live_exps[b] for b in idx], obs, rng=self.np_rng, sample_outcome=sampler,
             keep_rotated_frame=(rec.rot_axis is not None), atol=self.atol,
@@ -2275,7 +2415,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                     if gd.is_reset else
                     self._compile_meas_ref(payload, invert_result=rep_inv, flip_prob=0.0, meas_index=0)
                 )
-                m_shots = self._project_substep_batch(rec)
+                m_shots = self._project_substep_batch(rec, negate_cmp=(neg and not gd.is_reset))
             if gd.produces_measurements:
                 self._measurement_columns.append(~m_shots if rep_inv else m_shots.copy())
                 if cname == "MPP" and not supp:
@@ -2631,6 +2771,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
     def _unmatched_engine(
         self, store: LiveExpansions, obs: CompiledPauliAxis, kick: CompiledPauliAxis,
         shots: NDArray[np.intp], one_mask: NDArray[np.int64],
+        lock_u: NDArray[np.float64] | None = None,
     ) -> None:
         """One qubit of `do_unmatched_noisy_reset_z` in the engine: one peek, the draws (here),
         one apply. The reference peeks, draws and applies shot by shot, so when a shot fails the
@@ -2646,10 +2787,13 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         draw = ~((p1 <= 1e-12) | hi)
         bits = hi.astype(np.uint8)
         state0 = self.np_rng.bit_generator.state
-        bits[draw] = self.np_rng.random(int(draw.sum())) < p1[draw]
+        if lock_u is not None:
+            bits[draw] = lock_u[lst[draw]] < p1[draw]
+        else:
+            bits[draw] = self.np_rng.random(int(draw.sum())) < p1[draw]
         res = store.unmatched_apply(o, k, lst, bits, draw, bits.astype(np.int64) != one_mask[:n])
         failed_at = res.failure.shot if res.failure is not None else res.oom_at
-        if failed_at is not None:  # the reference had drawn only up to the failing shot
+        if failed_at is not None and lock_u is None:  # the reference had drawn only up to the failing shot
             self.np_rng.bit_generator.state = state0
             self.np_rng.random(int(draw[: failed_at + 1].sum()))
         self._engine_error(res.failure, res.oom_at, "mbe_unmatched_apply")
@@ -2744,6 +2888,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             shots = np.flatnonzero(comb[q])
             if len(shots) == 0:
                 continue
+            lock_u = self.np_rng.random(self.batch_size) if self._lockstep else None
             obs = self._compile_axis([(int(q), pauli)])
             kick = self._compile_axis([(int(q), kick_p)])
             store = self._engine_store(shots, obs, kick)
@@ -2752,7 +2897,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                 reset_one_mask.shape == comb.shape and comb.ndim == 2
             ):
                 one = np.asarray(reset_one_mask[q, shots]).astype(np.int64)
-                self._unmatched_engine(store, obs, kick, shots, one)
+                self._unmatched_engine(store, obs, kick, shots, one, lock_u)
                 continue
             for b_np in shots:
                 b = int(b_np)
@@ -2760,7 +2905,11 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                 if pb <= 1e-12 or pb >= 1.0 - 1e-12:
                     m_b = int(pb >= 1.0 - 1e-12)
                 else:
-                    m_b = self._sample_sync_born_bit(b, pb) if self._tab_rngs is not None else int(float(self.np_rng.random()) < pb)
+                    m_b = (
+                        self._sample_sync_born_bit(b, pb)
+                        if self._tab_rngs is not None
+                        else (int(lock_u[b] < pb) if lock_u is not None else int(float(self.np_rng.random()) < pb))
+                    )
                     m_res = measure_expansion(self._live_exps[b], obs, requested_bit=m_b, renormalize=True, keep_rotated_frame=False, atol=self.atol)
                     self._live_exps[b] = m_res.post_state
                 if m_b != int(reset_one_mask[q, b]) and self._live_exps[b].chi > 0:
@@ -2921,9 +3070,9 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
     def _branch_counters(self) -> dict[str, Any]:
         if not self._branch_requested:
             raise RuntimeError("_branch_counters is only available in stabilizer-branch mode")
-        if self._branch_batch is not None and self._branch_store is not None:
+        if self._branch_store is not None:
             out = self._live_branch_counters_dict()
-            engine_used = "branches"
+            engine_used = "terms" if self._branch_switched_to_terms else "branches"
         elif self._branch_frozen_counters is not None:
             out = copy.deepcopy(self._branch_frozen_counters)
             engine_used = "terms"
@@ -2940,7 +3089,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             raise RuntimeError("_branch_peak_per_shot is only available in stabilizer-branch mode")
         if self._branch_batch is not None:
             return self._branch_batch.peak_per_shot()
-        if self._branch_switched_to_terms:
+        if self._branch_switched_to_terms or self._switched_batches > 0:
             return np.zeros(self.batch_size, dtype=np.int16)
         raise RuntimeError("_branch_peak_per_shot is only available in stabilizer-branch mode")
 

@@ -946,8 +946,8 @@ def test_meas_drift_window_normalization_symmetry_and_postselect() -> None:
                     exp_p = p0_m if desired == 0 else (1.0 - p0_m)
                     assert abs(lm[0] - math.log(exp_p)) < 1e-12, (name, desired, lm[0])
 
-                # batch_step_meas selecting outcome 0 (u=0.0) and outcome 1 (u=nextafter(1,0)) both have finite log_mass.
-                for u_val, exp_m in ((0.0, 0), (math.nextafter(1.0, 0.0), 1)):
+                # batch_step_meas selecting outcome 1 (u=0.0) and outcome 0 (u=nextafter(1,0)) both have finite log_mass.
+                for u_val, exp_m in ((0.0, 1), (math.nextafter(1.0, 0.0), 0)):
                     fx = np.zeros((1, 1), dtype=np.uint64)
                     fz = np.zeros((1, 1), dtype=np.uint64)
                     nodes = np.array([nid], dtype=np.int64)

@@ -1957,16 +1957,339 @@ def test_v10_ip3_guard_rails(monkeypatch: pytest.MonkeyPatch) -> None:
     sim_fp.run()
     st_fp = sim_fp._branch_store
     assert st_fp is not None
-    # Simulate fork while another thread held _busy.
-    st_fp._busy, st_fp._busy_tid = True, -1
-    st_fp._reinit_after_fork()
-    assert st_fp._fork_poisoned is True
-    sim_fp.clear()
-    assert sim_fp._branch_store is not st_fp
-    assert sim_fp._branch_store is not None and not sim_fp._branch_store._fork_poisoned
-    sim_fp.run()
-    sim_ref = MagicsideSimulator(circ_small, batch_size=8, seed=19, _engine="branches", _probe=False)
-    sim_ref.run()
-    sim_ref.clear()
-    sim_ref.run()
-    assert np.array_equal(sim_fp.get_final_measurement_records(), sim_ref.get_final_measurement_records())
+    orig_native = st_fp.native
+    saved_h = orig_native._handle
+    try:
+        # Simulate fork while another thread held _busy.
+        st_fp._busy, st_fp._busy_tid = True, -1
+        st_fp._reinit_after_fork()
+        assert st_fp._fork_poisoned is True
+        sim_fp.clear()
+        assert sim_fp._branch_store is not st_fp
+        assert sim_fp._branch_store is not None and not sim_fp._branch_store._fork_poisoned
+        sim_fp.run()
+        sim_ref = MagicsideSimulator(circ_small, batch_size=8, seed=19, _engine="branches", _probe=False)
+        sim_ref.run()
+        sim_ref.clear()
+        sim_ref.run()
+        assert np.array_equal(sim_fp.get_final_measurement_records(), sim_ref.get_final_measurement_records())
+    finally:
+        # In-process simulation of _reinit_after_fork zeroes _handle without destroy; free it cleanly.
+        orig_native._handle = saved_h
+        orig_native.close()
+    del sim_rep, sim_fp, sim_ref, st_fp, orig_native
+    gc.collect()
+    assert bk.BranchStore.live_stores() == 0
+    assert bk.BranchState.live_states() == 0
+
+
+def _lockstep_records(
+    circ: stim.Circuit,
+    engine: Literal["branches", "terms"],
+    *,
+    batch_size: int,
+    n_batches: int,
+    seed: int,
+    loss: bool = False,
+    fast_leakage: bool = False,
+    sweep_bits: Any = None,
+    fault_channels: Any = None,
+    lockstep: bool = False,
+) -> np.ndarray:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        h = (
+            LeakageUint8Magic(fast_leakage=fast_leakage).compile_op_handler(
+                circuit=circ, batch_size=batch_size
+            )
+            if loss
+            else None
+        )
+        sim = MagicsideSimulator(
+            circ,
+            compiled_op_handler=h,
+            batch_size=batch_size,
+            seed=seed,
+            sweep_bits=sweep_bits,
+            fault_channels=fault_channels,
+            max_components=4096,
+            _engine=engine,
+            _probe=False,
+            _lockstep=lockstep,
+        )
+        outs = []
+        for k in range(n_batches):
+            if k:
+                sim.clear()
+            sim.run()
+            outs.append(sim.get_final_measurement_records().copy())
+    return np.concatenate(outs, axis=0)
+
+
+def test_v11_lockstep_identical_shots_all_golden_and_instruction_kinds() -> None:
+    """V11 (fast tier): identical shots across all magic_branch golden circuits, all instruction kinds, and codes up to 118q."""
+    from stimside._magic.gates import CliffordFaultChannel, FaultBranch
+
+    # 1. Every magic_branch golden circuit (both fast_leakage=False and True when leaky).
+    for cname, modes, has_leak, text in golden_test.CORPUS:
+        if "magic_branch" not in modes:
+            continue
+        circ = stim.Circuit(text)
+        for fl in ((False, True) if has_leak else (False,)):
+            a = _lockstep_records(circ, "branches", batch_size=16, n_batches=2, seed=20261031, loss=has_leak, fast_leakage=fl)
+            b = _lockstep_records(circ, "terms", batch_size=16, n_batches=2, seed=20261031, loss=has_leak, fast_leakage=fl, lockstep=True)
+            assert np.array_equal(a, b), f"lockstep mismatch on golden {cname} fast_leakage={fl}"
+
+    # 2. Instruction-kind coverage: MXX/MYY/MZZ, MPP with neg=True and inv=True, MPAD, SPP/SPP_DAG,
+    #    HERALDED_ERASE/HERALDED_PAULI_CHANNEL_1, PAULI_CHANNEL_1/2, E/ELSE, sweep bits, REPEAT,
+    #    programmatic CLIFFORD_FAULT, and fast_leakage shortcut without CCZ.
+    rng = np.random.default_rng(314)
+    sw = rng.integers(0, 2, size=(32, 3)).astype(np.bool_)
+    extra_cases: list[tuple[str, stim.Circuit, dict[str, Any]]] = [
+        (
+            "mxx_myy_mzz_mpp_neg_mpad",
+            stim.Circuit("""
+                R 0 1 2 3
+                H 0 1 2 3
+                I[T] 0 1 2 3
+                CX 0 1 2 3
+                I[CCZ] 0 1 2
+                MXX(0.03) 0 1 !2 3 1 3
+                MYY(0.02) 1 2 0 !3
+                MZZ(0.04) 0 2 !1 !3
+                MPP(0.03) X0*Y1 !Z1*X2 Y0*Z0*Y0 Z0*X0*Z0*X0 !Z0*X0*Z0*X0 X0*X0
+                MPAD(0.1) 0 1 0 1
+                RX 0
+                RY 1
+                RZ 2
+                MRX(0.04) 0
+                MRY(0.04) 1
+                MRZ(0.04) 2 3
+            """),
+            {},
+        ),
+        (
+            "spp_sweep_repeat_channels_heralded",
+            stim.Circuit("""
+                R 0 1 2
+                REPEAT 3 {
+                    H 0 1 2
+                    SPP X0*Z1 !Y1*Z2
+                    SPP_DAG Z0*X2
+                    I[T] 0 1
+                    HERALDED_ERASE(0.1) 0 !1
+                    HERALDED_PAULI_CHANNEL_1(0.03, 0.04, 0.05, 0.06) 1 !2
+                    PAULI_CHANNEL_1(0.04, 0.03, 0.02) 0 1 2
+                    PAULI_CHANNEL_2(0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01,0.01) 0 1 1 2
+                    E(0.15) X0 Y1
+                    ELSE_CORRELATED_ERROR(0.25) Z1 X2
+                    CX sweep[0] 0
+                    CZ sweep[1] 1
+                    CY sweep[2] 2
+                    M 0
+                    CX rec[-1] 1
+                    MR 1 2
+                }
+                M 0 1 2
+            """),
+            {"sweep_bits": sw},
+        ),
+        (
+            "prog_clifford_fault",
+            stim.Circuit("R 0 1 2\nH 0 1 2\nI[T] 0 1\nCX 0 1\nI[T_DAG] 1 2\nH 0 1 2\nM 0 1 2\n"),
+            {
+                "fault_channels": [
+                    CliffordFaultChannel(
+                        step_index=3,
+                        branches=(FaultBranch(0.2, "S", (0,)), FaultBranch(0.15, "CX", (1, 2))),
+                    )
+                ]
+            },
+        ),
+        (
+            "fast_leakage_shortcut_no_ccz",
+            stim.Circuit("""
+                R 0 1 2
+                H 0 1 2
+                I[T] 0 1
+                I[LEAKAGE_TRANSITION_1: (0.2, U-->2)] 0 1 2
+                H 0 1
+                S 1 2
+                CX 0 1 1 2
+                I[T_DAG] 0 2
+                H 0 1 2
+                M[LEAKAGE_PROJECTION_Z: (0.9, 2)] 0 1 2
+                MR 0 1 2
+            """),
+            {"loss": True, "fast_leakage": True},
+        ),
+    ]
+    for name, circ, kw in extra_cases:
+        a = _lockstep_records(circ, "branches", batch_size=32, n_batches=2, seed=55, **kw)
+        b = _lockstep_records(circ, "terms", batch_size=32, n_batches=2, seed=55, lockstep=True, **kw)
+        assert np.array_equal(a, b), f"lockstep mismatch on {name}"
+
+    # 3. Codes up to 118 qubits (rotated surface code d=7 with T gates and noise).
+    sc = stim.Circuit.generated(
+        "surface_code:rotated_memory_x",
+        distance=7,
+        rounds=2,
+        after_clifford_depolarization=0.003,
+        before_round_data_depolarization=0.003,
+        before_measure_flip_probability=0.003,
+        after_reset_flip_probability=0.003,
+    )
+    assert sc.num_qubits == 118
+    lines = str(sc).splitlines()
+    out_l: list[str] = []
+    inserted = False
+    for ln in lines:
+        out_l.append(ln)
+        if not inserted and ln.startswith("RX "):
+            out_l.extend(["I[T] 1 3", "DEPOLARIZE1(0.003) 1 3", "I[T_DAG] 1 3"])
+            inserted = True
+    sc_magic = stim.Circuit("\n".join(out_l))
+    a_sc = _lockstep_records(sc_magic, "branches", batch_size=16, n_batches=2, seed=71)
+    b_sc = _lockstep_records(sc_magic, "terms", batch_size=16, n_batches=2, seed=71, lockstep=True)
+    assert np.array_equal(a_sc, b_sc)
+
+
+@pytest.mark.slow
+def test_v11_slow_lockstep_random_noisy_and_leaky_circuits() -> None:
+    """V11 (slow tier): 100 random noisy + 100 random leaky circuits identical shot-for-shot across engines."""
+    for idx in range(100):
+        c_n = _random_t_cx(n=5, layers=4, p_t=0.35, seed=9000 + idx, p_noise=0.04)
+        a = _lockstep_records(c_n, "branches", batch_size=32, n_batches=1, seed=100 + idx)
+        b = _lockstep_records(c_n, "terms", batch_size=32, n_batches=1, seed=100 + idx, lockstep=True)
+        assert np.array_equal(a, b), f"random noisy mismatch at idx={idx}"
+
+        # Add leakage transition + projection on qubits 0..2
+        lines = str(c_n).splitlines()
+        mid = len(lines) // 2
+        lines.insert(mid, "I[LEAKAGE_TRANSITION_1: (0.15, U-->2)] 0 1 2")
+        lines.append("M[LEAKAGE_PROJECTION_Z: (0.9, 2)] 0 1 2")
+        c_l = stim.Circuit("\n".join(lines))
+        al = _lockstep_records(c_l, "branches", batch_size=32, n_batches=1, seed=200 + idx, loss=True)
+        bl = _lockstep_records(c_l, "terms", batch_size=32, n_batches=1, seed=200 + idx, loss=True, lockstep=True)
+        assert np.array_equal(al, bl), f"random leaky mismatch at idx={idx}"
+
+
+def test_v12_forced_trips_small_cap_identical_to_capfree_and_8_trip_stay() -> None:
+    """V12: forced trips switch to terms in lockstep, match cap-free bit-for-bit, warn once, and stay on terms after 8 trips."""
+    # Circuit with a prefix measurement (before the cap trips!) followed by enough T/CX to exceed cap=2.
+    circ = stim.Circuit("""
+        R 0 1 2 3 4 5
+        H 0 1 2 3 4 5
+        I[T] 0
+        H 0
+        M 0
+        I[T] 1 2 3 4 5
+        CX 1 2 3 4 2 3 4 5
+        DEPOLARIZE1(0.05) 1 2 3 4 5
+        H 1 2 3 4 5
+        I[T] 1 2 3 4 5
+        CX 1 3 2 4 3 5
+        H 1 2 3 4 5
+        M 1 2 3 4 5
+    """)
+    B = 16
+    ref = MagicsideSimulator(circ, batch_size=B, seed=42, max_components=4096, _engine="branches", _probe=False)
+    cap = MagicsideSimulator(circ, batch_size=B, seed=42, max_components=2, _engine="branches", _probe=False)
+
+    with warnings.catch_warnings(record=True) as wlog:
+        warnings.simplefilter("always", sm.MagicsideEngineWarning)
+        for k in range(12):
+            if k:
+                ref.clear()
+                cap.clear()
+            ref.run()
+            cap.run()
+            assert np.array_equal(
+                cap.get_final_measurement_records(), ref.get_final_measurement_records()
+            ), f"batch {k} differed from cap-free run"
+            cnt = cap._branch_counters()
+            if k < 7:
+                assert cnt["switched_batches"] == k + 1
+                assert cnt["engine_used"] == "branches"
+                assert cap._branch_store is not None
+            else:
+                assert cnt["switched_batches"] == 8
+                assert cnt["engine_used"] == "terms"
+                assert cap._lockstep is True
+        eng_warns = [w for w in wlog if issubclass(w.category, sm.MagicsideEngineWarning)]
+        # Exactly 2 warnings total: 1 on first trip, 1 on 8th trip permanent switch.
+        assert len(eng_warns) == 2, [str(w.message) for w in eng_warns]
+
+    # Explicit on_budget_exceeded="raise" still raises instead of switching.
+    sim_r = MagicsideSimulator(
+        circ, batch_size=B, seed=42, max_components=2, on_budget_exceeded="raise",
+        _engine="branches", _probe=False,
+    )
+    with pytest.raises(QueryBudgetExceededError):
+        sim_r.run()
+
+
+def test_v13_prefix_check_raises_when_lockstep_broken(monkeypatch: pytest.MonkeyPatch) -> None:
+    """V13: if lockstep is deliberately broken during a switched rerun, the prefix check raises and refuses delivery."""
+    circ = stim.Circuit("""
+        R 0 1 2 3 4
+        H 0 1 2 3 4
+        I[T] 0
+        H 0
+        M 0
+        I[T] 1 2 3 4
+        CX 1 2 3 4 2 3
+        H 1 2 3 4
+        I[T] 1 2 3 4
+        H 1 2 3 4
+        M 1 2 3 4
+    """)
+    sim = MagicsideSimulator(circ, batch_size=16, seed=7, max_components=2, _engine="branches", _probe=False)
+    orig_proj = sm.MagicsideSimulator._project_substep_batch
+
+    def _broken_proj(self_s: MagicsideSimulator, rec: Any, *, negate_cmp: bool = False) -> np.ndarray:
+        out = orig_proj(self_s, rec, negate_cmp=negate_cmp)
+        # Deliberately invert the first measurement column during lockstep rerun.
+        if self_s._branch_fallback_batch_active and len(self_s._measurement_columns) == 0:
+            return ~out
+        return out
+
+    monkeypatch.setattr(sm.MagicsideSimulator, "_project_substep_batch", _broken_proj)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", sm.MagicsideEngineWarning)
+        with pytest.raises(RuntimeError, match="Lockstep prefix mismatch"):
+            sim.run()
+    # Batch must NEVER be delivered after prefix mismatch.
+    assert sim._finished_running_circuit is False
+    with pytest.raises(RuntimeError):
+        sim.get_final_measurement_records()
+
+
+def test_v14_switch_works_without_seed() -> None:
+    """V14: sampling switch preserves initial RNG state and passes prefix verification when seed=None."""
+    circ = stim.Circuit("""
+        R 0 1 2 3 4
+        H 0 1 2 3 4
+        I[T] 0
+        H 0
+        M 0
+        I[T] 1 2 3 4
+        CX 1 2 3 4 2 3
+        DEPOLARIZE1(0.05) 1 2 3 4
+        H 1 2 3 4
+        I[T] 1 2 3 4
+        H 1 2 3 4
+        M 1 2 3 4
+    """)
+    sim = MagicsideSimulator(circ, batch_size=16, seed=None, max_components=2, _engine="branches", _probe=False)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", sm.MagicsideEngineWarning)
+        for k in range(3):
+            if k:
+                sim.clear()
+            sim.run()
+            recs = sim.get_final_measurement_records()
+            assert recs.shape == (16, 5)
+    cnt = sim._branch_counters()
+    assert cnt["switched_batches"] == 3
+    assert cnt["engine_used"] == "branches"

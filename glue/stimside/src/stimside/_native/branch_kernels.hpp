@@ -5245,13 +5245,15 @@ int32_t mbr_batch_step_meas(
             const uint8_t fl = flags_snap[s];
             if ((fl & 1U) == 0U) continue;
             const mbr::BatchMeasResolved& r = all_same ? res0 : dedup.at(shot_idx.get(s));
-            const bool inner_m = (r.child0 < 0)
-                ? true
-                : ((r.child1 < 0) ? false : (u_snap[s] >= r.p0));
             uint64_t* fx_s = &fx[s * nw];
             uint64_t* fz_s = &fz[s * nw];
             // Pre-kick s_bit snapshotted strictly BEFORE absorption or reset kicks.
             const bool s_bit = ((fl & 2U) != 0U);
+            // Lockstep rule (IP11): true outcome is 1 iff u < p1(true), independent of frame sign.
+            const bool inner_m = (r.child0 < 0)
+                ? true
+                : ((r.child1 < 0) ? false
+                   : (s_bit ? (u_snap[s] >= r.p0) : (u_snap[s] < 1.0 - r.p0)));
             const bool true_m = (inner_m != s_bit);
 
             if (r.meas_type == mbr::kMeasAbsorbed && inner_m) {

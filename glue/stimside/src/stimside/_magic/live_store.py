@@ -209,6 +209,7 @@ def raise_born_failure(fail: _me.FactorFailure, n_qubits: int, atol: float) -> N
 def born_outcomes(
     res: _me.SplitResult, atol: float, rng: np.random.Generator,
     sample_outcome: Callable[[int, float], int] | None,
+    *, uniforms: NDArray[np.float64] | None = None, negate_cmp: bool = False,
 ) -> tuple[NDArray[np.bool_], NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
     """Born mass checks and outcome sampling over active shots; returns (out, z0, z1, chosen)."""
     idx = np.flatnonzero(res.cls == _me.CLS_ACTIVE)
@@ -227,9 +228,13 @@ def born_outcomes(
         )
     zero_floor = K1_CANCEL_REL_TOL * z
     if sample_outcome is None:
-        u = rng.random(len(idx))  # one draw per active shot, pinned ones included
-        p1 = np.minimum(1.0, np.maximum(0.0, z1 / (z0 + z1)))
-        out = np.where(z0 <= zero_floor, True, np.where(z1 <= zero_floor, False, u < p1))
+        u = rng.random(len(idx)) if uniforms is None else uniforms[idx]
+        if negate_cmp:
+            p0 = np.minimum(1.0, np.maximum(0.0, z0 / (z0 + z1)))
+            out = np.where(z0 <= zero_floor, True, np.where(z1 <= zero_floor, False, u >= p0))
+        else:
+            p1 = np.minimum(1.0, np.maximum(0.0, z1 / (z0 + z1)))
+            out = np.where(z0 <= zero_floor, True, np.where(z1 <= zero_floor, False, u < p1))
     else:
         out = np.array([bool(sample_outcome(i, min(1.0, max(0.0, z1_i / z_i))))
                         for i, (z1_i, z_i) in enumerate(zip(z1.tolist(), z.tolist()))])

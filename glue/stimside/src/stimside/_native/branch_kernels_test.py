@@ -3143,8 +3143,12 @@ def _scalar_ref_batch_meas(
             pk1 = 1 if c1 < 0 else min(32767, max(st.node_info(c1)[0], st.node_info(c1)[2]))
             seen[nid] = (p0, c0, c1, mt, ax, az, pk0, pk1)
         p0, c0, c1, mt, ax, az, pk0, pk1 = seen[nid]
-        inner_m = True if c0 < 0 else (False if c1 < 0 else (float(uniforms[s]) >= p0))
         s_bit = bool(_anti_words_py(fx[s], fz[s], mx, mz))
+        u_s = float(uniforms[s])
+        inner_m = (
+            True if c0 < 0
+            else (False if c1 < 0 else ((u_s >= p0) if s_bit else (u_s < 1.0 - p0)))
+        )
         true_m = inner_m ^ s_bit
         if mt == bk.MBR_MEAS_ABSORBED and inner_m:
             fx[s] ^= ax
@@ -3703,7 +3707,7 @@ def test_batch_step_meas_uniforms_validation_and_atomicity() -> None:
             out_true_m=tm,
             out_p_chosen=pc,
         )
-        assert list(tm) == [0, 1]
+        assert list(tm) == [1, 0]
         assert np.all(np.isfinite(lm)) and np.all(pc > 0.0)
 
         # Inactive shot (sel_mask=False) with NaN / inf / 2.0 is ignored and left untouched.
