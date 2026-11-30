@@ -38,6 +38,7 @@ from stimside._magic.live_store import (
     LiveExpansions, block_table, born_outcomes, engine_numerics_available, raise_born_failure,
     raise_factor_failure, raise_split_failure, register_own_axis, register_own_list,
 )
+from stimside._native import branch_kernels as _bk
 from stimside._native.magic_engine import CLS_ACTIVE, CLS_DEAD, CLS_TRIVIAL, MagicBatchEngine
 from stimside._magic.gates import (
     CliffordFaultChannel, CompiledPauliAxis, canonical_clifford_gate_name_and_arity,
@@ -104,6 +105,13 @@ def _parse_branch_engine_env() -> bool:
 # Private switch (no public flag): stabilizer-branch engine ("terms" default, or "branches").
 _BRANCH_ENGINE: bool = _parse_branch_engine_env()
 _BRANCH_STORE_MAX_NODES: int = _BB_MAX_NODES
+_DEFAULT_BRANCH_MAX_COMPONENTS: int = 256
+_DEFAULT_PROBE_WORK_LIMIT: int = 1_500_000
+_PROBE_TARGET_SHOTS: int = 1000
+
+
+class MagicsideEngineWarning(UserWarning):
+    """Warning emitted when the stabilizer-branch engine falls back to the term engine."""
 
 # Private E1 reference-tableau memo controls (per-instance bounded LRU; off for compiled engines).
 _REF_MEMO_ENABLED = True
@@ -570,7 +578,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         reference_sample: Sequence[int | bool] | NDArray[np.bool_] | None = None,
         record_unleaked_to_leaked: bool = False, record_leakage_events: bool = False,
         sync_tableside_rng: bool | None = False, atol: float = DEFAULT_ATOL,
-        _engine: str | None = None,
+        _engine: str | None = None, _probe: bool = True,
     ) -> None:
         if not isinstance(circuit, stim.Circuit):
             raise TypeError(f"Expected stim.Circuit, got {type(circuit)!r}")
@@ -583,6 +591,15 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             self._engine_override = "branches" if norm_eng == "branches" else "terms"
         else:
             raise ValueError(f"Unsupported _engine={_engine!r}; expected 'terms', 'branches', or None")
+        self._branch_switched_to_terms: bool = False
+        self._branch_requested: bool = self._want_branch_engine()
+        self._probe_enabled: bool = bool(_probe)
+        self._probe_done: bool = False
+        self._probe_result: dict[str, Any] | None = None
+        self._branch_frozen_counters: dict[str, Any] | None = None
+        self._switched_batches: int = 0
+        self._parked_shots: int = 0
+        self._current_op: stim.CircuitInstruction | None = None
         self.circuit, self.batch_size = circuit, int(batch_size)
         self.fault_mode: Literal["DIRECT", "SELECTOR"] = parse_enum(fault_mode, FAULT_MODES, "fault_mode")
         self.backend: Literal["STREAM", "QUERY"] = parse_enum(backend, BACKENDS, "backend")
@@ -599,6 +616,10 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         self.seed = seed
         self.query_budget, self.max_components, self.on_budget_exceeded = resolve_budget(
             query_budget, max_components, on_budget_exceeded
+        )
+        self._branch_raise_on_limit: bool = (
+            (on_budget_exceeded is not None and self.on_budget_exceeded == "raise")
+            or query_budget is not None
         )
         self._explicit_ref_sample: NDArray[np.bool_] | None = None
         if reference_sample is not None:
@@ -659,9 +680,18 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         self.clear()
 
     def _want_branch_engine(self) -> bool:
+        if self._branch_switched_to_terms:
+            return False
         if self._engine_override is not None:
             return self._engine_override == "branches"
         return bool(_BRANCH_ENGINE)
+
+    def _effective_branch_max_components(self) -> int:
+        if self.max_components is not None:
+            return int(self.max_components)
+        if self.query_budget is not None:
+            return int(self.query_budget.max_terms)
+        return _DEFAULT_BRANCH_MAX_COMPONENTS
 
     def _check_branch_guards(self) -> None:
         if self.backend == "QUERY":
@@ -792,14 +822,11 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         if self.record_leakage_events:
             self._leakage_events = [[] for _ in range(self.batch_size)]
         self._circuit_time = 0
+        self._current_op = None
         self._used_interactively = self._finished_running_circuit = self._started = False
         if self._want_branch_engine():
             self._check_branch_guards()
-            mc_cap = (
-                0
-                if (self.max_components is None or self.on_budget_exceeded != "raise")
-                else int(self.max_components)
-            )
+            mc_cap = self._effective_branch_max_components()
             if self._branch_store is None:
                 self._branch_store_token = _StoreOwnerToken()
                 self._branch_store = _SharedBranchStore(self._eff_nq, max_components=mc_cap)
@@ -811,7 +838,11 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                 cap = effective_store_max_nodes(_BRANCH_STORE_MAX_NODES)
                 old_store = self._branch_store
                 with old_store.lock:
-                    if old_store.node_count_unlocked() > cap:
+                    cap_tightened = (
+                        mc_cap > 0
+                        and (old_store.max_components == 0 or mc_cap < old_store.max_components)
+                    )
+                    if old_store.node_count_unlocked() > cap or cap_tightened:
                         if old_store.owner_count() <= 1:
                             old_store.clear_inplace()
                         else:
@@ -879,6 +910,222 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
     def get_current_circuit_time(self) -> int:
         return self._circuit_time
 
+    def _exec_circuit_body(self) -> None:
+        if self.circuit == self._circuit_snap:
+            for op in self._unrolled_ops:
+                self._do_instruction(op)
+        else:
+            self._do(self.circuit)
+        if len(self._unrolled_ops) == 0 and 0 in self._prog_faults:
+            for slot_idx, ch in self._prog_faults[0]:
+                self._fire_fault_channel_live(slot_idx, ch)
+        self._flush_magic()
+
+    def _make_probe_runner(self, probe_batch_size: int) -> MagicsideSimulator:
+        assert self._branch_store is not None
+        ps = self.__class__.__new__(self.__class__)
+        ps.__dict__.update(self.__dict__)
+        ps.batch_size = probe_batch_size
+        ps._branch_store = self._branch_store
+        ps._branch_store_token = None
+        ps._branch_batch = BranchBatch(
+            self._eff_nq, probe_batch_size, self._branch_store, record_trace=False
+        )
+        ps._log_branch_masses = ps._branch_batch.log_mass
+        ps._live_ref_tab = ReferenceCHPTableau(self._eff_nq)
+        ps._live_frame_events = []
+        ps._live_exps = []
+        ps._pending_magic = []
+        ps._measurement_columns = []
+        ps._cached_m2d = None
+        ps.qubit_coords = {}
+        ps.qubit_tags = {}
+        ps.coords_shifts = []
+        ps._unleaked_to_leaked_events = (
+            [[] for _ in range(probe_batch_size)] if self.record_unleaked_to_leaked else []
+        )
+        ps._leakage_events = (
+            [[] for _ in range(probe_batch_size)] if self.record_leakage_events else []
+        )
+        ps._corr_occurred = np.zeros(probe_batch_size, dtype=np.bool_)
+        ps._circuit_time = 0
+        ps._current_op = None
+        ps._used_interactively = False
+        ps._finished_running_circuit = False
+        ps._started = True
+        ps._compiled_op_handler = _TrivialCompiledOpHandler()
+        ps.compiled_op_handler = ps._compiled_op_handler
+        ps._has_trivial_handler = True
+        ps._shot_np_rngs = None
+        ps._tab_rngs = None
+        ps._tab_rngs_x = None
+        ps._bitgen_cache = None
+        ps._probe_done = True
+        ps._probe_enabled = False
+        return ps
+
+    def _reset_probe_batch_state(self, *, restore_trace: bool) -> None:
+        assert self._branch_store is not None
+        self._measurement_columns.clear()
+        self._cached_m2d = None
+        self.qubit_coords = {}
+        self.qubit_tags = {}
+        self.coords_shifts = []
+        self._compiled_op_handler.clear()
+        if self.record_unleaked_to_leaked:
+            self._unleaked_to_leaked_events = [[] for _ in range(self.batch_size)]
+        if self.record_leakage_events:
+            self._leakage_events = [[] for _ in range(self.batch_size)]
+        self._circuit_time = 0
+        self._current_op = None
+        self._branch_batch = BranchBatch(
+            self._eff_nq,
+            self.batch_size,
+            self._branch_store,
+            record_trace=(self._branch_record_trace if restore_trace else False),
+        )
+        self._log_branch_masses = self._branch_batch.log_mass
+        self._live_ref_tab = ReferenceCHPTableau(self._eff_nq)
+        self._live_frame_events = []
+        self._corr_occurred.fill(False)
+        self._bitgen_cache = None
+
+    def _run_branch_probe(self) -> None:
+        assert self._branch_store is not None and self._branch_batch is not None
+        store = self._branch_store
+        mc_cap = self._effective_branch_max_components()
+        work_limit = int(_DEFAULT_PROBE_WORK_LIMIT)
+        saved_rng_state = None if self.seed is not None else copy.deepcopy(self.np_rng.bit_generator.state)
+        use_fast_runner = (
+            self._has_trivial_handler
+            and self._sweep_mat is None
+            and self.batch_size < 64
+        )
+        if use_fast_runner:
+            probe_b = 64
+            n_probe_batches = max(1, (_PROBE_TARGET_SHOTS + probe_b - 1) // probe_b)
+            runner = self._make_probe_runner(probe_b)
+        else:
+            probe_b = self.batch_size
+            n_probe_batches = max(1, (_PROBE_TARGET_SHOTS + probe_b - 1) // probe_b)
+            runner = self
+
+        work_start, _ = store.work_info()
+        store.set_work_limit(work_limit)
+        probe_shots = 0
+        probe_peak = 1
+        trip_exc: QueryBudgetExceededError | None = None
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                for i in range(n_probe_batches):
+                    if use_fast_runner:
+                        if i > 0:
+                            runner._branch_batch = BranchBatch(
+                                self._eff_nq, probe_b, store, record_trace=False
+                            )
+                            runner._log_branch_masses = runner._branch_batch.log_mass
+                            runner._live_ref_tab = ReferenceCHPTableau(self._eff_nq)
+                            runner._live_frame_events = []
+                            runner._measurement_columns = []
+                            runner._corr_occurred.fill(False)
+                            runner._circuit_time = 0
+                            runner._current_op = None
+                    else:
+                        if i > 0:
+                            self._reset_probe_batch_state(restore_trace=False)
+                        else:
+                            assert self._branch_batch is not None
+                            self._branch_batch.trace = None
+                    runner.np_rng = (
+                        np.random.default_rng(derived_seed(self.seed, (1 << 62) + i))
+                        if self.seed is not None
+                        else np.random.default_rng()
+                    )
+                    runner._bitgen_cache = None
+                    runner._exec_circuit_body()
+                    probe_shots += probe_b
+                    assert runner._branch_batch is not None
+                    if runner._branch_batch.peak.size:
+                        probe_peak = max(probe_peak, int(runner._branch_batch.peak.max()))
+        except QueryBudgetExceededError as exc:
+            trip_exc = exc
+        finally:
+            store.set_work_limit(0)
+
+        work_end, last_b = store.work_info()
+        probe_work = max(0, int(work_end - work_start))
+
+        if trip_exc is None:
+            self._probe_done = True
+            self._probe_result = {
+                "tripped": False,
+                "shots": int(probe_shots),
+                "peak_branches": int(probe_peak),
+                "work": int(probe_work),
+            }
+            if not use_fast_runner:
+                self._reset_probe_batch_state(restore_trace=True)
+                if saved_rng_state is not None:
+                    self.np_rng = np.random.default_rng()
+                    self.np_rng.bit_generator.state = saved_rng_state
+                else:
+                    self._init_rngs()
+            return
+
+        # Probe tripped either max_components or work_limit.
+        if runner._branch_batch is not None and runner._branch_batch.peak.size:
+            probe_peak = max(probe_peak, int(runner._branch_batch.peak.max()))
+        probe_peak = max(probe_peak, int(last_b))
+        probe_shots += probe_b
+        is_work = isinstance(trip_exc.__cause__, _bk.BranchWorkBudgetError)
+        limit_kind = "work" if is_work else "max_components"
+        limit_val = work_limit if is_work else mc_cap
+        observed_val = probe_work if is_work else max(int(last_b), probe_peak)
+        instr_idx = int(runner._circuit_time)
+        if runner._current_op is not None:
+            instr_str = str(runner._current_op)
+        elif instr_idx < len(self._unrolled_ops):
+            instr_str = str(self._unrolled_ops[instr_idx])
+        else:
+            instr_str = "<end>"
+        self._probe_result = {
+            "tripped": True,
+            "shots": int(probe_shots),
+            "peak_branches": int(probe_peak),
+            "work": int(probe_work),
+            "instruction_index": instr_idx,
+            "instruction": instr_str,
+            "limit": limit_kind,
+            "limit_value": int(limit_val),
+            "observed": int(observed_val),
+        }
+        if self._branch_raise_on_limit:
+            raise trip_exc
+
+        if is_work:
+            msg = (
+                f"stabilizer-branch engine stopped in its probe at instruction {instr_idx} "
+                f"({instr_str}): {observed_val} work steps exceed probe work_limit={limit_val}. "
+                f"This circuit is outside its regime; running the term engine instead. "
+                f'Pass _engine="terms" to skip the probe.'
+            )
+        else:
+            msg = (
+                f"stabilizer-branch engine stopped in its probe at instruction {instr_idx} "
+                f"({instr_str}): {observed_val} branches exceed max_components={limit_val}. "
+                f"This circuit is outside its regime; running the term engine instead. "
+                f'Pass _engine="terms" to skip the probe.'
+            )
+        warnings.warn(msg, MagicsideEngineWarning, stacklevel=3)
+        self._branch_frozen_counters = self._live_branch_counters_dict()
+        self._probe_done = True
+        self._branch_switched_to_terms = True
+        self.clear()
+        if saved_rng_state is not None:
+            self.np_rng.bit_generator.state = saved_rng_state
+        self._started = True
+
     def run(self) -> list[np.ndarray] | None:
         """Execute the full circuit across all ``batch_size`` shots.
 
@@ -892,21 +1139,15 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                 or self._finished_running_circuit):
             raise ValueError("MagicsideSimulator is not clean; call .clear() before .run().")
         self._started = True
+        if self._branch_batch is not None and self._probe_enabled and not self._probe_done:
+            self._run_branch_probe()
         can_use_compiled = self._has_trivial_handler and not self.sync_tableside_rng
         if self.backend == "QUERY":
             self._run_compiled_query()
         elif can_use_compiled and (self.fault_mode == "SELECTOR" or self._norm_reals is not None):
             self._run_compiled_stream()
         else:
-            if self.circuit == self._circuit_snap:
-                for op in self._unrolled_ops:
-                    self._do_instruction(op)
-            else:
-                self._do(self.circuit)
-            if len(self._unrolled_ops) == 0 and 0 in self._prog_faults:
-                for slot_idx, ch in self._prog_faults[0]:
-                    self._fire_fault_channel_live(slot_idx, ch)
-            self._flush_magic()
+            self._exec_circuit_body()
         if self._branch_batch is not None:
             vals, cnts = np.unique(self._branch_batch.peak, return_counts=True)
             assert self._branch_shot_hist is not None and self._branch_faults_realized is not None
@@ -1195,6 +1436,12 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             new._branch_faults_realized = (
                 None if self._branch_faults_realized is None else dict(self._branch_faults_realized)
             )
+        new._probe_result = None if self._probe_result is None else dict(self._probe_result)
+        new._branch_frozen_counters = (
+            None
+            if self._branch_frozen_counters is None
+            else copy.deepcopy(self._branch_frozen_counters)
+        )
         new._corr_occurred = self._corr_occurred.copy()
         new._live_ref_tab = self._live_ref_tab.copy()
         new._live_frame_events = list(self._live_frame_events)
@@ -1617,6 +1864,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             self._do_instruction(op)
 
     def _do_instruction(self, op: stim.CircuitInstruction) -> None:
+        self._current_op = op
         t, n = self._circuit_time, len(self._unrolled_ops)
         if (t < n or (t == 0 and n == 0)) and t in self._prog_faults:
             for slot_idx, ch in self._prog_faults[t]:
@@ -2599,12 +2847,11 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             raise RuntimeError("_get_branch_state is only available in stabilizer-branch mode")
         return self._branch_batch.branch_state(self._validate_shot_idx(shot))
 
-    def _branch_counters(self) -> dict[str, Any]:
-        if self._branch_batch is None or self._branch_store is None:
-            raise RuntimeError("_branch_counters is only available in stabilizer-branch mode")
+    def _live_branch_counters_dict(self) -> dict[str, Any]:
+        assert self._branch_store is not None
         snap = self._branch_store.counters()
         retired = self._branch_retired_counters
-        out: dict[str, Any] = {
+        return {
             "store_nodes": int(snap["store_nodes"]),
             "store_bytes_estimate": int(snap["store_bytes_estimate"]),
             "store_clears": int(snap["store_clears"]) + (0 if retired is None else int(retired["store_clears"])),
@@ -2630,12 +2877,32 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                 else dict(self._branch_faults_realized)
             ),
         }
+
+    def _branch_counters(self) -> dict[str, Any]:
+        if not self._branch_requested:
+            raise RuntimeError("_branch_counters is only available in stabilizer-branch mode")
+        if self._branch_batch is not None and self._branch_store is not None:
+            out = self._live_branch_counters_dict()
+            engine_used = "branches"
+        elif self._branch_frozen_counters is not None:
+            out = copy.deepcopy(self._branch_frozen_counters)
+            engine_used = "terms"
+        else:
+            raise RuntimeError("_branch_counters is only available in stabilizer-branch mode")
+        out["engine_used"] = engine_used
+        out["probe"] = None if self._probe_result is None else dict(self._probe_result)
+        out["switched_batches"] = int(self._switched_batches)
+        out["parked_shots"] = int(self._parked_shots)
         return out
 
     def _branch_peak_per_shot(self) -> NDArray[np.int16]:
-        if self._branch_batch is None:
+        if not self._branch_requested:
             raise RuntimeError("_branch_peak_per_shot is only available in stabilizer-branch mode")
-        return self._branch_batch.peak_per_shot()
+        if self._branch_batch is not None:
+            return self._branch_batch.peak_per_shot()
+        if self._branch_switched_to_terms:
+            return np.zeros(self.batch_size, dtype=np.int16)
+        raise RuntimeError("_branch_peak_per_shot is only available in stabilizer-branch mode")
 
     def state_vector(
         self, shot: int = 0, *, endian: Literal["little", "big"] = "little", trace_selectors: bool = True, normalize: bool = True,

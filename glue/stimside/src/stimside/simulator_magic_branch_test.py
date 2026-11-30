@@ -11,7 +11,9 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 from typing import Any
+import warnings
 
 import numpy as np
 import pytest
@@ -33,7 +35,7 @@ from stimside._magic.phase_qfe import (
     apply_local_unitary_c128,
 )
 from stimside._magic.plan import compile_direct
-from stimside._magic.query import QueryBudgetExceededError
+from stimside._magic.query import QueryBudget, QueryBudgetExceededError
 from stimside._magic.statevector import _apply_pauli_to_dense_le, reconstruct_statevector
 from stimside._magic.trajectory import run_direct
 from stimside._native import branch_kernels as bk
@@ -1036,6 +1038,10 @@ def test_section7_counters_branch_state_multiword_and_no_leaks() -> None:
         "meas_forked",
         "branches_hist",
         "faults_realized",
+        "engine_used",
+        "probe",
+        "switched_batches",
+        "parked_shots",
     }
     assert set(cnt.keys()) == expected_keys
     assert set(cnt["transitions_new"].keys()) == set(bk.MBR_KIND_NAMES)
@@ -1380,6 +1386,232 @@ def test_wp6_sparse_pauli_and_correlated_noise_parity_and_replay(
     assert sim_l_sp._branch_counters()["faults_realized"]["pauli_faults"] > 0
 
     del sim_sparse, sim_traced, sim_d, sim_m_sp, sim_m_tr, sim_l_sp, sim_l_tr
+    gc.collect()
+    assert bk.BranchStore.live_stores() == 0
+    assert bk.BranchState.live_states() == 0
+
+
+# ---------------------------------------------------------------------------
+# IP1 Tests: V1 (bounded split search on CCZ k=5..10), V2 (probe/limits), V3 (cap lowering)
+# ---------------------------------------------------------------------------
+
+def test_v1_disjoint_ccz_k5_to_k10_bounded_search() -> None:
+    """V1: First batch of k=5..10 disjoint CCZ followed by a measurement finishes quickly with 2^k branches."""
+    for k in range(5, 11):
+        lines = [f"H {q}" for q in range(3 * k)]
+        lines += [f"I[CCZ] {3 * i} {3 * i + 1} {3 * i + 2}" for i in range(k)]
+        lines.append("MX 0")
+        circ = stim.Circuit("\n".join(lines))
+        t0 = time.perf_counter()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            sim = MagicsideSimulator(
+                circ, batch_size=1, seed=42, max_components=4096, _engine="branches"
+            )
+            sim.run()
+        dt = time.perf_counter() - t0
+        eng_warns = [w for w in caught if issubclass(w.category, sm.MagicsideEngineWarning)]
+        assert not eng_warns, f"k={k} unexpectedly tripped probe: {eng_warns}"
+        assert dt < 5.0, f"k={k} took {dt:.3f}s (expected well under 2s)"
+        assert int(sim._branch_peak_per_shot().max()) == (1 << k)
+        cnt = sim._branch_counters()
+        assert cnt["engine_used"] == "branches"
+        assert isinstance(cnt["probe"], dict) and cnt["probe"]["tripped"] is False
+
+
+def test_v2_probe_limits_warning_terms_switch_and_raise(monkeypatch: pytest.MonkeyPatch) -> None:
+    """V2: Random T+CX trips probe -> one warning + term-engine exact match; showcase passes; raise mode raises."""
+    # 1. Default settings on 10- and 12-qubit random T+CX: one warning, switches self & copies, equals terms.
+    for n in (10, 12):
+        circ = _random_t_cx(n=n, layers=12, p_t=0.25, seed=7, p_noise=0.002)
+        t0 = time.perf_counter()
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            sim_b = MagicsideSimulator(circ, batch_size=64, seed=77, _engine="branches")
+            sim_b.run()
+            rec_b1 = sim_b.get_final_measurement_records()
+            sim_copy = copy.copy(sim_b)
+            sim_b.clear()
+            sim_b.run()
+            rec_b2 = sim_b.get_final_measurement_records()
+            sim_copy.clear()
+            sim_copy.run()
+            rec_c2 = sim_copy.get_final_measurement_records()
+        dt = time.perf_counter() - t0
+        assert dt < 10.0, f"rand_n{n} took {dt:.3f}s"
+        eng_warns = [w for w in caught if issubclass(w.category, sm.MagicsideEngineWarning)]
+        assert len(eng_warns) == 1, f"expected 1 warning for rand_n{n}, got {len(eng_warns)}"
+        wmsg = str(eng_warns[0].message)
+        assert "instruction" in wmsg and "max_components=256" in wmsg and '_engine="terms"' in wmsg
+
+        cnt = sim_b._branch_counters()
+        assert cnt["engine_used"] == "terms"
+        assert isinstance(cnt["probe"], dict) and cnt["probe"]["tripped"] is True
+        assert cnt["probe"]["limit"] == "max_components"
+        assert cnt["probe"]["limit_value"] == 256
+        assert cnt["probe"]["observed"] > 256
+        pk = sim_b._branch_peak_per_shot()
+        assert pk.dtype == np.int16 and pk.shape == (64,)
+        assert sim_copy._branch_counters()["engine_used"] == "terms"
+
+        sim_t = MagicsideSimulator(circ, batch_size=64, seed=77, _engine="terms")
+        sim_t.run()
+        rec_t1 = sim_t.get_final_measurement_records()
+        sim_t.clear()
+        sim_t.run()
+        rec_t2 = sim_t.get_final_measurement_records()
+        assert np.array_equal(rec_b1, rec_t1)
+        assert np.array_equal(rec_b2, rec_t2)
+        assert np.array_equal(rec_c2, rec_t2)
+
+    # 2. Work-limit probe trip switches to terms with limit="work" and exact term match.
+    circ_w = _random_t_cx(n=6, layers=10, p_t=0.3, seed=9, p_noise=0.002)
+    monkeypatch.setattr(sm, "_DEFAULT_PROBE_WORK_LIMIT", 50)
+    with warnings.catch_warnings(record=True) as caught_w:
+        warnings.simplefilter("always")
+        sim_w = MagicsideSimulator(circ_w, batch_size=32, seed=88, max_components=4096, _engine="branches")
+        sim_w.run()
+        rec_wb = sim_w.get_final_measurement_records()
+    monkeypatch.setattr(sm, "_DEFAULT_PROBE_WORK_LIMIT", 1_500_000)
+    w_warns = [w for w in caught_w if issubclass(w.category, sm.MagicsideEngineWarning)]
+    assert len(w_warns) == 1
+    assert "work_limit=50" in str(w_warns[0].message)
+    cnt_w = sim_w._branch_counters()
+    assert cnt_w["engine_used"] == "terms"
+    assert cnt_w["probe"]["tripped"] is True and cnt_w["probe"]["limit"] == "work"
+    sim_wt = MagicsideSimulator(circ_w, batch_size=32, seed=88, _engine="terms")
+    sim_wt.run()
+    assert np.array_equal(rec_wb, sim_wt.get_final_measurement_records())
+
+    # 3. Showcase-style circuits pass probe; delivered batches are bit-identical to _probe=False (seeded & unseeded).
+    for label, circ_s, use_leak in (
+        ("xmem_k6", _xmem_t(6), False),
+        ("c08_leak", _corpus_circuit("c08_magic_with_leakage")[0], True),
+    ):
+        op1 = LeakageUint8Magic() if use_leak else None
+        op2 = LeakageUint8Magic() if use_leak else None
+        with warnings.catch_warnings(record=True) as caught_s:
+            warnings.simplefilter("always")
+            s_p = MagicsideSimulator(circ_s, op_handler=op1, batch_size=32, seed=42, _engine="branches", _probe=True)
+            s_p.run()
+            r1_p = s_p.get_final_measurement_records()
+            s_p.clear()
+            s_p.run()
+            r2_p = s_p.get_final_measurement_records()
+        assert not [w for w in caught_s if issubclass(w.category, sm.MagicsideEngineWarning)], label
+        assert s_p._branch_counters()["engine_used"] == "branches"
+        assert s_p._branch_counters()["probe"]["tripped"] is False
+
+        s_np = MagicsideSimulator(circ_s, op_handler=op2, batch_size=32, seed=42, _engine="branches", _probe=False)
+        assert s_np._branch_counters()["probe"] is None
+        s_np.run()
+        r1_np = s_np.get_final_measurement_records()
+        s_np.clear()
+        s_np.run()
+        r2_np = s_np.get_final_measurement_records()
+        assert np.array_equal(r1_p, r1_np), label
+        assert np.array_equal(r2_p, r2_np), label
+
+    # Unseeded simulator preserves caller RNG state across probe.
+    c_u = _xmem_t(4)
+    s_u1 = MagicsideSimulator(c_u, batch_size=16, seed=None, _engine="branches", _probe=True)
+    s_u2 = MagicsideSimulator(c_u, batch_size=16, seed=None, _engine="branches", _probe=False)
+    shared_state = copy.deepcopy(s_u1.np_rng.bit_generator.state)
+    s_u2.np_rng.bit_generator.state = shared_state
+    s_u1.run()
+    s_u2.run()
+    assert np.array_equal(s_u1.get_final_measurement_records(), s_u2.get_final_measurement_records())
+
+    # 4. on_budget_exceeded="raise" and explicit query_budget raise QueryBudgetExceededError instead of switching.
+    circ_hard = _random_t_cx(n=10, layers=12, p_t=0.25, seed=7, p_noise=0.002)
+    sim_r1 = MagicsideSimulator(circ_hard, batch_size=16, seed=5, on_budget_exceeded="raise", _engine="branches")
+    with pytest.raises(QueryBudgetExceededError):
+        sim_r1.run()
+    assert sim_r1._branch_counters()["engine_used"] == "branches"
+    assert sim_r1._branch_counters()["probe"]["tripped"] is True
+
+    sim_r2 = MagicsideSimulator(
+        circ_hard, batch_size=16, seed=5, query_budget=QueryBudget(max_terms=64), _engine="branches"
+    )
+    with pytest.raises(QueryBudgetExceededError):
+        sim_r2.run()
+    assert sim_r2._branch_counters()["engine_used"] == "branches"
+
+
+def test_v3_lowering_cap_on_warm_store_matches_cold_store() -> None:
+    """V3: Lowering max_components on a warm store enforces the cap identically to a cold store."""
+    circ = stim.Circuit(
+        """
+        R 0 1 2 3 4 5
+        H 0 1 2 3 4 5
+        I[CCZ] 0 1 2 3 4 5
+        MX 0 3
+        """
+    )
+    # 2 disjoint CCZ -> 4 branches. Warm at cap=64, then lower cap to 2.
+    sim = MagicsideSimulator(
+        circ, batch_size=8, seed=19, max_components=64, on_budget_exceeded="raise", _engine="branches", _probe=False
+    )
+    sim.run()
+    assert int(sim._branch_peak_per_shot().max()) == 4
+
+    # Shared copy keeps its warm store unaffected when the other lowers cap.
+    sim_keep = copy.copy(sim)
+    sim.max_components = 2
+    sim.clear()
+    assert sim._branch_store is not sim_keep._branch_store
+    with pytest.raises(QueryBudgetExceededError):
+        sim.run()
+    sim_keep.clear()
+    sim_keep.run()
+    assert int(sim_keep._branch_peak_per_shot().max()) == 4
+
+    # Sole owner lowering cap also clears store and raises identically to a cold store.
+    sim_keep.max_components = 2
+    sim_keep.clear()
+    with pytest.raises(QueryBudgetExceededError):
+        sim_keep.run()
+
+    sim_cold = MagicsideSimulator(
+        circ, batch_size=8, seed=19, max_components=2, on_budget_exceeded="raise", _engine="branches", _probe=False
+    )
+    with pytest.raises(QueryBudgetExceededError):
+        sim_cold.run()
+
+    # Direct C++ BranchStore cache hits (step_rotations, step_meas, step_peek) also enforce lowered cap.
+    with bk.BranchStore(6, max_components=64) as store:
+        x_ccz = np.array([[1], [2], [4], [3], [5], [6], [7]], dtype=np.uint64)
+        z_ccz = np.zeros((7, 1), dtype=np.uint64)
+        k_ccz = np.zeros(7, dtype=np.uint8)
+        e_ccz = np.array([1, 1, 1, 7, 7, 7, 1], dtype=np.uint8)
+        n1 = store.step_rotations(0, 1, bk.MBR_KIND_CCZ, 0, x_ccz, z_ccz, k_ccz, e_ccz)
+        n2 = store.step_rotations(n1, 2, bk.MBR_KIND_CCZ, 0, x_ccz << 3, z_ccz, k_ccz, e_ccz)
+        # Z_0 anticommutes with pending X-type CCZ rotations -> resolves to 4 branches!
+        mx0 = np.zeros(1, dtype=np.uint64)
+        mz0 = np.array([1], dtype=np.uint64)
+        p0_peek = store.step_peek(n2, 3, mx0, mz0, 0)
+        assert 0.0 <= p0_peek <= 1.0
+        p0, c0, c1, *_ = store.step_meas(n2, 4, bk.MBR_KIND_MEAS, mx0, mz0, 0)
+        assert c0 >= 0 and c1 >= 0
+        # Also populate a cached rotation whose child resolves to 4 branches.
+        n_rot = store.step_rotations(
+            n2, 5, bk.MBR_KIND_T, 0,
+            mx0.reshape(1, 1), mz0.reshape(1, 1), np.zeros(1, np.uint8), np.array([1], np.uint8),
+        )
+        assert store.node_info(n_rot)[0] == 4
+        # Lower cap to 2 without clearing: cached peek, meas, and rotation hits must all raise BranchBudgetError.
+        store.set_max_components(2)
+        with pytest.raises(bk.BranchBudgetError):
+            store.step_peek(n2, 3, mx0, mz0, 0)
+        with pytest.raises(bk.BranchBudgetError):
+            store.step_meas(n2, 4, bk.MBR_KIND_MEAS, mx0, mz0, 0)
+        with pytest.raises(bk.BranchBudgetError):
+            store.step_rotations(
+                n2, 5, bk.MBR_KIND_T, 0,
+                mx0.reshape(1, 1), mz0.reshape(1, 1), np.zeros(1, np.uint8), np.array([1], np.uint8),
+            )
+
+    del sim, sim_keep, sim_cold
     gc.collect()
     assert bk.BranchStore.live_stores() == 0
     assert bk.BranchState.live_states() == 0

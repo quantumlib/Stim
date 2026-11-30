@@ -752,15 +752,23 @@ def test_t14b_mfe_differential_clifford_split_resolve_and_qturns() -> None:
             parity_cases.append(s)
 
         assert len(parity_cases) >= 1050
+        budget_fallbacks = 0
         for O in parity_cases:
             O_set = frozenset(O)
             assert bk.is_clifford(O) == bool(mfe.is_clifford(O_set))
             if not mfe.is_clifford(O_set):
                 ref_lam, ref_dep = mfe.choose_split(O_set, maxdepth=5)
                 cpp_lam, cpp_dep = bk.choose_split(O, max_depth=5)
-                assert (cpp_lam, cpp_dep) == (int(ref_lam), int(ref_dep))
+                if cpp_dep == 0 and int(ref_dep) > 0:
+                    # IP1 constant search cap (kSplitSearchCap=1500) returns deterministic fallback min(O).
+                    assert cpp_lam == min(O)
+                    assert int(ref_dep) >= 3
+                    budget_fallbacks += 1
+                else:
+                    assert (cpp_lam, cpp_dep) == (int(ref_lam), int(ref_dep))
             else:
                 assert bk.choose_split(O, max_depth=5) == (0, 0)
+        assert budget_fallbacks <= 25
 
         # 2. >= 160 random single-branch and multi-branch (K=1,2,3) resolve + step_rotations + step_qturns
         max_w_err = 0.0
@@ -1505,8 +1513,8 @@ def test_t14_fallback_oracle_exercised_when_ref_absent(
 
 
 def test_t15_exhaustive_46_symbol_hostile_abi_sweep() -> None:
-    """Probe EVERY single one of the 46 `mbr_*` symbols with hostile C ABI inputs + wrapper checks."""
-    assert len(bk._SPECS) == 46
+    """Probe EVERY single one of the `mbr_*` symbols with hostile C ABI inputs + wrapper checks."""
+    assert len(bk._SPECS) == 48
     lib = bk.get_branch_kernels_lib()
     probed: set[str] = set()
 
@@ -1697,6 +1705,13 @@ def test_t15_exhaustive_46_symbol_hostile_abi_sweep() -> None:
     call("mbr_store_destroy", 0)  # null-safe no-op
     assert call("mbr_store_clear", 0) == bk.MBR_ERR_INVALID_ARG
     assert call("mbr_store_set_max_components", 0, 4) == bk.MBR_ERR_INVALID_ARG
+    assert call("mbr_store_set_work_limit", 0, 10) == bk.MBR_ERR_INVALID_ARG
+    assert call("mbr_store_set_work_limit", h_store, 0) == bk.MBR_OK
+    out_u64 = ctypes.c_uint64()
+    assert call("mbr_store_work_info", 0, ctypes.addressof(out_u64), ctypes.addressof(out_sz)) == bk.MBR_ERR_INVALID_ARG
+    assert call("mbr_store_work_info", h_store, 0, ctypes.addressof(out_sz)) == bk.MBR_ERR_INVALID_ARG
+    assert call("mbr_store_work_info", h_store, ctypes.addressof(out_u64), 0) == bk.MBR_ERR_INVALID_ARG
+    assert call("mbr_store_work_info", h_store, ctypes.addressof(out_u64), ctypes.addressof(out_sz)) == bk.MBR_OK
 
     # 29-33. node_count, node_info, node_branch, node_pending, node_dense
     assert call("mbr_store_node_count", 0, ctypes.addressof(out_sz)) == bk.MBR_ERR_INVALID_ARG
@@ -2280,7 +2295,6 @@ for op_name, op_fn in (
     ("mbr_state_qturn", lambda c: c["s"].qturn(np.array([5], np.uint64), np.array([2], np.uint64), 0)),
     ("mbr_state_zproject", lambda c: c["s"].zproject(np.array([1], np.uint64), 0, 0)),
     ("mbr_state_project", lambda c: c["s"].project(np.array([4], np.uint64), np.array([1], np.uint64), 0, 0)),
-    ("mbr_state_definite", lambda c: c["s"].definite(np.array([5], np.uint64), np.array([2], np.uint64), 0)),
     ("mbr_state_generators", lambda c: c["s"].generators()),
     ("mbr_state_canon", lambda c: c["s"].canon()),
     ("mbr_state_canonical_key", lambda c: c["s"].canonical_key()),
@@ -2297,6 +2311,33 @@ for op_name, op_fn in (
         lambda c, r: _check(r is not None),
         lambda c: c["s"].close(),
     )
+
+def _setup_large_definite():
+    # d = 65 > 64 exercises the heap-fallback path of definite() (d <= 64 is zero-alloc).
+    n = 65
+    nw = 2
+    A = np.zeros((n, nw), np.uint64)
+    for j in range(n):
+        A[j, j >> 6] = np.uint64(1 << (j & 63))
+    s = bk.BranchState.from_arrays(
+        n,
+        np.zeros(nw, np.uint64),
+        A,
+        np.zeros(n, np.uint8),
+        np.zeros((n, n), np.uint8),
+        np.arange(n, dtype=np.int32),
+    )
+    k0 = s.canonical_key()
+    return {"s": s, "k0": k0}
+
+test_case(
+    "mbr_state_definite",
+    _setup_large_definite,
+    lambda c: c["s"].definite(np.array([1, 0], np.uint64), np.array([0, 0], np.uint64), 0),
+    lambda c: _check(c["s"].canonical_key() == c["k0"], "state mutated on OOM"),
+    lambda c, r: _check(r == 1),
+    lambda c: c["s"].close(),
+)
 
 test_case(
     "mbr_state_overlap",
@@ -2643,6 +2684,7 @@ out_hc = np.zeros(4, np.uint64)
 out_sz = ctypes.c_size_t()
 out_sz2 = ctypes.c_size_t()
 out_u32 = ctypes.c_uint32()
+out_u64 = ctypes.c_uint64()
 out_i64 = ctypes.c_int64()
 px_b = np.zeros((1, 1), np.uint64)
 pz_b = np.zeros((1, 1), np.uint64)
@@ -2658,6 +2700,8 @@ zero_calls = {
     "mbr_state_pauli": lambda: lib.mbr_state_pauli(st_z._handle, bk.addr(x0), bk.addr(z0), 0, bk.addr(out_c)),
     "mbr_state_to_dense": lambda: lib.mbr_state_to_dense(st_z._handle, 0, bk.addr(out_dense), 16),
     "mbr_store_set_max_components": lambda: lib.mbr_store_set_max_components(store_z._handle, 100),
+    "mbr_store_set_work_limit": lambda: lib.mbr_store_set_work_limit(store_z._handle, 0),
+    "mbr_store_work_info": lambda: lib.mbr_store_work_info(store_z._handle, ctypes.addressof(out_u64), ctypes.addressof(out_sz)),
     "mbr_store_node_count": lambda: lib.mbr_store_node_count(store_z._handle, ctypes.addressof(out_sz)),
     "mbr_store_node_info": lambda: lib.mbr_store_node_info(store_z._handle, 0, ctypes.addressof(out_sz), ctypes.addressof(out_sz2), ctypes.addressof(out_u32)),
     "mbr_store_node_pending": lambda: lib.mbr_store_node_pending(store_z._handle, ids_z["n1"], bk.addr(px_b), bk.addr(pz_b), bk.addr(pk_b), bk.addr(pe_b)),
@@ -2745,7 +2789,7 @@ def test_t15_genuine_cpp_oom_all_allocating_entrypoints(tmp_path: Path) -> None:
     assert proc.returncode == 0, f"OOM child rc={proc.returncode}\n{proc.stdout}\n{proc.stderr[-3000:]}"
     rep = json.loads(proc.stdout.strip().splitlines()[-1])
     assert len(rep["allocating"]) == 33
-    assert len(rep["zero_alloc"]) == 20
+    assert len(rep["zero_alloc"]) == 22
     assert all(v["allocs"] >= 1 and v["tested_ks"] >= 1 for v in rep["allocating"].values())
     assert all(v == 0 for v in rep["zero_alloc"].values())
 

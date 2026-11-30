@@ -109,7 +109,9 @@ def _normalize_counters(raw):
         if k == "branches_hist":
             out[k] = {str(bk): int(bv) for bk, bv in sorted(v.items(), key=lambda kv: int(kv[0]))}
         elif isinstance(v, dict):
-            out[k] = {str(sk): int(sv) for sk, sv in v.items()}
+            out[k] = _normalize_counters(v)
+        elif v is None or isinstance(v, (bool, str)):
+            out[k] = v
         else:
             out[k] = int(v)
     return out

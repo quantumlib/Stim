@@ -36,6 +36,7 @@ MBR_ERR_INVALID_ARG = -1
 MBR_ERR_OOM = -2
 MBR_ERR_FLOAT_DRIFT = -3
 MBR_ERR_BUDGET = -4
+MBR_ERR_WORK_BUDGET = -5
 
 MBR_KIND_T = 0
 MBR_KIND_CCZ = 1
@@ -62,6 +63,10 @@ class BranchBudgetError(RuntimeError):
     """Raised when a native branch operation exceeds `max_components` (status -4)."""
 
 
+class BranchWorkBudgetError(BranchBudgetError):
+    """Raised when a native branch operation exceeds the armed work limit (status -5)."""
+
+
 def _check_rc(rc: int, op: str) -> None:
     if rc == MBR_OK:
         return
@@ -73,6 +78,8 @@ def _check_rc(rc: int, op: str) -> None:
         raise FloatingPointError(f"{op}: numerical drift exceeded tolerance (rc={rc})")
     if rc == MBR_ERR_BUDGET:
         raise BranchBudgetError(f"{op}: branch count exceeded max_components (rc={rc})")
+    if rc == MBR_ERR_WORK_BUDGET:
+        raise BranchWorkBudgetError(f"{op}: work count exceeded probe work limit (rc={rc})")
     raise RuntimeError(f"{op}: unexpected native status {rc}")
 
 
@@ -105,6 +112,8 @@ _SPECS: tuple[AbiSpec, ...] = (
     ("mbr_store_destroy", [_VP], None),
     ("mbr_store_clear", [_VP], _I32),
     ("mbr_store_set_max_components", [_VP, _SZ], _I32),
+    ("mbr_store_set_work_limit", [_VP, _U64], _I32),
+    ("mbr_store_work_info", [_VP, _VP, _VP], _I32),
     ("mbr_store_node_count", [_VP, _VP], _I32),
     ("mbr_store_node_info", [_VP, _I64, _VP, _VP, _VP], _I32),
     ("mbr_store_node_branch", [_VP, _I64, _SZ, _VP, _VP], _I32),
@@ -812,6 +821,22 @@ class BranchStore:
         h = self._require_open()
         mc = _as_size_t_scalar(max_components, "max_components")
         _check_rc(self._lib.mbr_store_set_max_components(h, mc), "mbr_store_set_max_components")
+
+    def set_work_limit(self, work_limit: int) -> None:
+        h = self._require_open()
+        wl = _as_u64_scalar(work_limit, "work_limit")
+        _check_rc(self._lib.mbr_store_set_work_limit(h, wl), "mbr_store_set_work_limit")
+
+    def work_info(self) -> tuple[int, int]:
+        """Return `(work_count, last_budget_branches)` for this store."""
+        h = self._require_open()
+        wc = ctypes.c_uint64()
+        lb = ctypes.c_size_t()
+        _check_rc(
+            self._lib.mbr_store_work_info(h, ctypes.addressof(wc), ctypes.addressof(lb)),
+            "mbr_store_work_info",
+        )
+        return int(wc.value), int(lb.value)
 
     @property
     def node_count(self) -> int:

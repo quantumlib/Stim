@@ -32,6 +32,7 @@ constexpr int32_t kErrInvalidArg = -1;
 constexpr int32_t kErrOom = -2;
 constexpr int32_t kErrFloatDrift = -3;
 constexpr int32_t kErrBudget = -4;
+constexpr int32_t kErrWorkBudget = -5;
 
 constexpr size_t kMaxQubits = static_cast<size_t>(std::numeric_limits<int32_t>::max());
 constexpr size_t kMaxDenseQubits = 26U;
@@ -496,28 +497,57 @@ inline int8_t definite(
     const MbrState& s, const uint64_t* x, const uint64_t* z, uint8_t kappa
 ) {
     const size_t nw = s.nw, d = s.d;
-    std::vector<uint8_t> v(d, 0U);
-    if (words_any_nonzero(x, nw)) {
-        std::vector<uint64_t> av(nw, 0ULL);
-        for (size_t j = 0; j < d; ++j) {
-            if (get_bit(x, s.piv[j]) != 0U) {
-                v[j] = 1U;
-                xor_words_inplace(av.data(), &s.A[j * nw], nw);
-            }
-        }
-        if (std::memcmp(av.data(), x, nw * sizeof(uint64_t)) != 0) {
-            return 0;
-        }
-    }
     uint32_t e = static_cast<uint32_t>(kappa)
         + (static_cast<uint32_t>(word_dot_parity(z, s.h.data(), nw)) << 1U);
+    if (!words_any_nonzero(x, nw)) {
+        for (size_t j = 0; j < d; ++j) {
+            if (word_dot_parity(&s.A[j * nw], z, nw) != 0U) {
+                return 0;
+            }
+        }
+        return ((e & 3U) == 0U) ? 1 : -1;
+    }
+    uint8_t v_stack[64];
+    size_t v_idx_stack[64];
+    std::vector<uint8_t> v_heap;
+    std::vector<size_t> v_idx_heap;
+    uint8_t* v = v_stack;
+    size_t* v_idx = v_idx_stack;
+    if (d > 64U) {
+        v_heap.assign(d, 0U);
+        v_idx_heap.resize(d);
+        v = v_heap.data();
+        v_idx = v_idx_heap.data();
+    } else if (d > 0U) {
+        std::memset(v, 0, d);
+    }
+    uint64_t av_stack[8];
+    std::vector<uint64_t> av_heap;
+    uint64_t* av = av_stack;
+    if (nw > 8U) {
+        av_heap.assign(nw, 0ULL);
+        av = av_heap.data();
+    } else {
+        std::memset(av, 0, nw * sizeof(uint64_t));
+    }
+    size_t nv = 0U;
+    for (size_t j = 0; j < d; ++j) {
+        if (get_bit(x, s.piv[j]) != 0U) {
+            v[j] = 1U;
+            v_idx[nv++] = j;
+            xor_words_inplace(av, &s.A[j * nw], nw);
+        }
+    }
+    if (std::memcmp(av, x, nw * sizeof(uint64_t)) != 0) {
+        return 0;
+    }
     for (size_t j = 0; j < d; ++j) {
         const uint8_t tj = word_dot_parity(&s.A[j * nw], z, nw);
         const uint8_t vj = v[j];
         uint32_t gv = 0U;
         const uint8_t* row = &s.Gamma[j * d];
-        for (size_t k = 0; k < d; ++k) {
-            gv += static_cast<uint32_t>(row[k] & v[k]);
+        for (size_t m = 0; m < nv; ++m) {
+            gv += static_cast<uint32_t>(row[v_idx[m]]);
         }
         // Unreduced gv MUST be added to e (mod-4 sum, NOT mod-2!).
         if (((tj ^ static_cast<uint8_t>(gv & 1U) ^ static_cast<uint8_t>(s.ell[j] & vj)) & 1U) != 0U) {
@@ -859,42 +889,77 @@ inline bool same_phase(const MbrState& a, const MbrState& b, MbrComplex& out_rat
     return false;
 }
 
-// Compute <a|b> (conjugate-linear in a, linear in b).
-inline MbrComplex overlap(const MbrState& a, const MbrState& b) {
+// Compute <a|b> using precomputed stabilizer generators of `a` (conjugate-linear in a).
+inline MbrComplex overlap_with_gens(
+    const MbrState& a,
+    const uint64_t* gx, const uint64_t* gz, const uint8_t* gk,
+    const MbrState& b
+) {
     const size_t n = a.n_qubits, nw = a.nw;
-    // Sound disjoint-coset shortcut (valid for BOTH canonical and non-canonical states).
-    if (a.d == b.d && a.A == b.A && a.h != b.h) {
-        std::vector<uint64_t> dlt(nw);
-        for (size_t w = 0; w < nw; ++w) dlt[w] = a.h[w] ^ b.h[w];
-        std::vector<uint64_t> av(nw, 0ULL);
-        for (size_t j = 0; j < a.d; ++j) {
-            if (get_bit(dlt.data(), a.piv[j]) != 0U) {
-                xor_words_inplace(av.data(), &a.A[j * nw], nw);
-            }
-        }
-        if (av != dlt) return {0.0, 0.0};
+    // Zero-alloc pre-pass: any generator with eigenvalue -1 on b proves <a|b> == 0 immediately.
+    int8_t ev_stack[64];
+    std::vector<int8_t> ev_heap;
+    int8_t* ev0 = ev_stack;
+    if (n > 64U) {
+        ev_heap.resize(n);
+        ev0 = ev_heap.data();
     }
-    std::vector<uint64_t> gx, gz;
-    std::vector<uint8_t> gk;
-    generators(a, gx, gz, gk);
-    MbrState c_copy;
-    bool copied = false;
+    size_t first_indef = n;
+    for (size_t g = n; g-- > 0U;) {
+        const int8_t ev = definite(b, &gx[g * nw], &gz[g * nw], gk[g]);
+        if (ev < 0) return {0.0, 0.0};
+        ev0[g] = ev;
+        if (ev == 0) first_indef = g;
+    }
+    if (first_indef == n) {
+        return same_phase_assumed(a, b);
+    }
+    MbrState c_copy = b;
     MbrComplex f{1.0, 0.0};
-    for (size_t g = 0; g < n; ++g) {
-        const MbrState& cur = copied ? c_copy : b;
-        const int8_t ev = definite(cur, &gx[g * nw], &gz[g * nw], gk[g]);
+    for (size_t g = first_indef; g < n; ++g) {
+        if (ev0[g] > 0) continue;
+        const int8_t ev = (g == first_indef)
+            ? 0
+            : definite(c_copy, &gx[g * nw], &gz[g * nw], gk[g]);
         if (ev < 0) return {0.0, 0.0};
         if (ev == 0) {
-            if (!copied) {
-                c_copy = b;
-                copied = true;
-            }
             const MbrComplex step = apply_project(c_copy, &gx[g * nw], &gz[g * nw], gk[g], 0U);
             f = cmul(f, step);
             if (f.re == 0.0 && f.im == 0.0) return {0.0, 0.0};
         }
     }
-    return cmul(f, same_phase_assumed(a, copied ? c_copy : b));
+    return cmul(f, same_phase_assumed(a, c_copy));
+}
+
+// Compute <a|b> (conjugate-linear in a, linear in b).
+inline MbrComplex overlap(const MbrState& a, const MbrState& b) {
+    const size_t nw = a.nw;
+    // Sound disjoint-coset shortcut (valid for BOTH canonical and non-canonical states).
+    if (a.d == b.d && a.A == b.A && a.h != b.h) {
+        uint64_t dlt_stack[8], av_stack[8];
+        std::vector<uint64_t> dlt_heap, av_heap;
+        uint64_t* dlt = dlt_stack;
+        uint64_t* av = av_stack;
+        if (nw > 8U) {
+            dlt_heap.resize(nw);
+            av_heap.assign(nw, 0ULL);
+            dlt = dlt_heap.data();
+            av = av_heap.data();
+        } else {
+            std::memset(av, 0, nw * sizeof(uint64_t));
+        }
+        for (size_t w = 0; w < nw; ++w) dlt[w] = a.h[w] ^ b.h[w];
+        for (size_t j = 0; j < a.d; ++j) {
+            if (get_bit(dlt, a.piv[j]) != 0U) {
+                xor_words_inplace(av, &a.A[j * nw], nw);
+            }
+        }
+        if (std::memcmp(av, dlt, nw * sizeof(uint64_t)) != 0) return {0.0, 0.0};
+    }
+    std::vector<uint64_t> gx, gz;
+    std::vector<uint8_t> gk;
+    generators(a, gx, gz, gk);
+    return overlap_with_gens(a, gx.data(), gz.data(), gk.data(), b);
 }
 
 inline bool to_dense(const MbrState& s, bool big_endian, double* out_psi_ri) noexcept {
@@ -985,7 +1050,7 @@ constexpr uint32_t kInvalidStateId = std::numeric_limits<uint32_t>::max();
 constexpr double kPruneRelTol = 1e-13;
 constexpr double kImpossibleProb = 1e-13;
 constexpr double kDriftTol = 1e-8;
-constexpr size_t kOver20SearchCap = 10000U;
+constexpr size_t kSplitSearchCap = 1500U;
 
 inline uint32_t clz64(uint64_t x) noexcept {
     return static_cast<uint32_t>(__builtin_clzll(x));
@@ -1205,13 +1270,101 @@ inline std::string serialize_parity_set(const std::vector<ParityVec>& O) {
 }
 
 // Precondition: O is sorted ascending (big-endian ParityVec order), deduplicated, nonzero.
+// Expresses O in a GF(2) basis of its own span first, so the rank-20 cutoff and table size
+// depend only on rank(O), not on the highest variable index.
 inline bool is_clifford_sorted(const std::vector<ParityVec>& O) {
     if (O.empty()) return true;
-    if (O.size() < 15U) return false;
-    const size_t r_eff = O.back().bit_length();
-    if (r_eff > 20U) return false;
+    const size_t m = O.size();
+    if (m < 15U) return false;
 
-    const size_t nw_f = (r_eff <= 6U) ? 1U : (size_t(1) << (r_eff - 6U));
+    uint32_t coords_stack[64];
+    std::vector<uint32_t> coords_heap;
+    uint32_t* coords = coords_stack;
+    if (m > 64U) {
+        coords_heap.resize(m);
+        coords = coords_heap.data();
+    }
+
+    size_t rank = 0U;
+    if (O.back().extra.empty()) {
+        uint64_t b64[20];
+        uint64_t pm64[20];
+        for (size_t i = 0; i < m; ++i) {
+            uint64_t rem = O[i].w0;
+            uint32_t c = 0U;
+            for (size_t j = 0; j < rank; ++j) {
+                if ((rem & pm64[j]) != 0ULL) {
+                    rem ^= b64[j];
+                    c |= (uint32_t(1) << j);
+                }
+            }
+            if (rem != 0ULL) {
+                if (rank == 20U) return false;
+                b64[rank] = rem;
+                pm64[rank] = rem & (~rem + 1ULL);
+                c |= (uint32_t(1) << rank);
+                ++rank;
+            }
+            coords[i] = c;
+        }
+    } else {
+        ParityVec basis[20];
+        size_t piv[20];
+        for (size_t i = 0; i < m; ++i) {
+            ParityVec rem = O[i];
+            uint32_t c = 0U;
+            for (size_t j = 0; j < rank; ++j) {
+                if (rem.get_bit(piv[j]) != 0U) {
+                    rem.xor_with(basis[j]);
+                    c |= (uint32_t(1) << j);
+                }
+            }
+            if (!rem.is_zero()) {
+                if (rank == 20U) return false;
+                piv[rank] = rem.lowest_bit();
+                basis[rank] = std::move(rem);
+                c |= (uint32_t(1) << rank);
+                ++rank;
+            }
+            coords[i] = c;
+        }
+    }
+
+    // Fast exact degree 1..3 check in stack bitsets when |O| <= 64 (avoids allocating a 2^rank table).
+    if (m <= 64U) {
+        uint64_t col[20] = {};
+        for (size_t i = 0; i < m; ++i) {
+            uint32_t c = coords[i];
+            const uint64_t bit = uint64_t(1) << i;
+            while (c != 0U) {
+                const uint32_t a = static_cast<uint32_t>(ctz64(c));
+                col[a] |= bit;
+                c &= (c - 1U);
+            }
+        }
+        for (size_t a = 0; a < rank; ++a) {
+            if ((popcount64(col[a]) & 1) != 0) return false;
+        }
+        for (size_t a = 0; a < rank; ++a) {
+            const uint64_t ca = col[a];
+            for (size_t b = a + 1U; b < rank; ++b) {
+                const uint64_t cab = ca & col[b];
+                if ((popcount64(cab) & 1) != 0) return false;
+                if (cab == 0ULL) continue;
+                for (size_t c = b + 1U; c < rank; ++c) {
+                    if ((popcount64(cab & col[c]) & 1) != 0) return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // O(|O|) degree-1 precheck before allocating the 2^rank Mobius table.
+    uint32_t xor_all = 0U;
+    for (size_t i = 0; i < m; ++i) xor_all ^= coords[i];
+    if (xor_all != 0U) return false;
+
+    const size_t nw_f = (rank <= 6U) ? 1U : (size_t(1) << (rank - 6U));
     uint64_t f_stack[16] = {};
     std::vector<uint64_t> f_heap;
     uint64_t* F = f_stack;
@@ -1219,8 +1372,8 @@ inline bool is_clifford_sorted(const std::vector<ParityVec>& O) {
         f_heap.assign(nw_f, 0ULL);
         F = f_heap.data();
     }
-    for (const ParityVec& x : O) {
-        const uint32_t idx = static_cast<uint32_t>(x.w0);
+    for (size_t i = 0; i < m; ++i) {
+        const uint32_t idx = coords[i];
         F[idx >> 6U] |= (uint64_t(1) << (idx & 63U));
     }
 
@@ -1232,7 +1385,7 @@ inline bool is_clifford_sorted(const std::vector<ParityVec>& O) {
         0x0000FFFF0000FFFFULL,
         0x00000000FFFFFFFFULL,
     };
-    const size_t intra_end = std::min<size_t>(r_eff, 6U);
+    const size_t intra_end = std::min<size_t>(rank, 6U);
     for (size_t j = 0; j < intra_end; ++j) {
         const uint32_t shift = uint32_t(1) << j;
         const uint64_t mask = kIntraMask[j];
@@ -1240,7 +1393,7 @@ inline bool is_clifford_sorted(const std::vector<ParityVec>& O) {
             F[w] ^= (F[w] >> shift) & mask;
         }
     }
-    for (size_t j = 6U; j < r_eff; ++j) {
+    for (size_t j = 6U; j < rank; ++j) {
         const size_t step = size_t(1) << (j - 6U);
         const size_t stride = step << 1U;
         for (size_t base = 0; base < nw_f; base += stride) {
@@ -1253,13 +1406,13 @@ inline bool is_clifford_sorted(const std::vector<ParityVec>& O) {
     auto test_bit = [F](uint32_t idx) noexcept -> bool {
         return ((F[idx >> 6U] >> (idx & 63U)) & 1ULL) != 0ULL;
     };
-    for (size_t a = 0; a < r_eff; ++a) {
+    for (size_t a = 0; a < rank; ++a) {
         const uint32_t ba = uint32_t(1) << a;
         if (test_bit(ba)) return false;
-        for (size_t b = a + 1U; b < r_eff; ++b) {
+        for (size_t b = a + 1U; b < rank; ++b) {
             const uint32_t bab = ba | (uint32_t(1) << b);
             if (test_bit(bab)) return false;
-            for (size_t c = b + 1U; c < r_eff; ++c) {
+            for (size_t c = b + 1U; c < rank; ++c) {
                 if (test_bit(bab | (uint32_t(1) << c))) return false;
             }
         }
@@ -1307,10 +1460,20 @@ inline bool split_chain_dfs(
     uint32_t depth,
     size_t& budget,
     std::unordered_map<std::string, uint32_t>& max_failed,
-    ParityVec* out_first_lam
+    ParityVec* out_first_lam,
+    uint64_t* work_count,
+    uint64_t work_limit,
+    bool* work_exceeded
 ) {
     if (is_clifford_sorted(O)) return true;
     if (depth == 0U || budget == 0U) return false;
+    if (work_count != nullptr) {
+        *work_count += 1U;
+        if (work_limit > 0U && *work_count > work_limit) {
+            if (work_exceeded != nullptr) *work_exceeded = true;
+            return false;
+        }
+    }
     --budget;
     const std::string key = serialize_parity_set(O);
     auto it = max_failed.find(key);
@@ -1324,11 +1487,13 @@ inline bool split_chain_dfs(
             lam.xor_with(O[idx]);
         }
         std::vector<ParityVec> qO = quotient_parity_set(O, lam);
-        if (split_chain_dfs(qO, depth - 1U, budget, max_failed, nullptr)) {
+        if (split_chain_dfs(
+                qO, depth - 1U, budget, max_failed, nullptr,
+                work_count, work_limit, work_exceeded)) {
             if (out_first_lam != nullptr) *out_first_lam = std::move(lam);
             return true;
         }
-        if (budget == 0U) return false;
+        if ((work_exceeded != nullptr && *work_exceeded) || budget == 0U) return false;
     }
     max_failed[key] = depth;
     return false;
@@ -1341,7 +1506,10 @@ inline SplitEntry choose_split_sorted(
     std::unordered_map<std::string, SplitEntry>* cache,
     uint64_t* subcache_hits,
     uint64_t* subcache_misses,
-    uint64_t* bytes_estimate
+    uint64_t* bytes_estimate,
+    uint64_t* work_count = nullptr,
+    uint64_t work_limit = 0U,
+    bool* work_exceeded = nullptr
 ) {
     std::string cache_key;
     if (cache != nullptr) {
@@ -1354,20 +1522,24 @@ inline SplitEntry choose_split_sorted(
         if (subcache_misses != nullptr) *subcache_misses += 1U;
     }
 
-    const bool over_20 = (O.back().bit_length() > 20U);
-    size_t budget = over_20 ? kOver20SearchCap : std::numeric_limits<size_t>::max();
+    size_t budget = kSplitSearchCap;
     std::unordered_map<std::string, uint32_t> max_failed;
     SplitEntry res{O[0], 0};
     for (uint32_t d = 1U; d <= max_depth; ++d) {
         ParityVec chosen;
-        if (split_chain_dfs(O, d, budget, max_failed, &chosen)) {
+        if (split_chain_dfs(
+                O, d, budget, max_failed, &chosen,
+                work_count, work_limit, work_exceeded)) {
             res.lam = std::move(chosen);
             res.depth = static_cast<int32_t>(d);
             break;
         }
-        if (budget == 0U) break;
+        if ((work_exceeded != nullptr && *work_exceeded) || budget == 0U) break;
     }
 
+    if (work_exceeded != nullptr && *work_exceeded) {
+        return res;
+    }
     if (cache != nullptr) {
         const size_t entry_bytes = 64U + cache_key.capacity()
             + sizeof(SplitEntry) + res.lam.extra.capacity() * sizeof(uint64_t);
@@ -1487,6 +1659,11 @@ struct PeekKeyHash {
     }
 };
 
+struct PeekEntry {
+    double p0 = 0.0;
+    uint32_t peak = 1U;
+};
+
 struct StateStrKey {
     uint32_t state_id = 0U;
     std::string aux;
@@ -1525,7 +1702,7 @@ struct MbrStore {
 
     std::unordered_map<TransKey, int64_t, TransKeyHash> trans;
     std::unordered_map<MeasKey, MeasEntry, MeasKeyHash> meas;
-    std::unordered_map<PeekKey, double, PeekKeyHash> peek;
+    std::unordered_map<PeekKey, PeekEntry, PeekKeyHash> peek;
 
     // Five exact-key sub-caches
     std::unordered_map<StateStrKey, std::vector<MbrBranch>, StateStrKeyHash> resolve_cache;
@@ -1548,6 +1725,24 @@ struct MbrStore {
 
     // Current heap estimate (recomputed on clear())
     uint64_t bytes_estimate = 0U;
+
+    // Work counter and probe work limit (work_limit == 0 means disarmed)
+    uint64_t work_count = 0U;
+    uint64_t work_limit = 0U;
+    size_t last_budget_branches = 0U;
+
+    inline int32_t check_node_cap(int64_t nid) noexcept {
+        if (max_components == 0U || nid < 0 || static_cast<size_t>(nid) >= nodes.size()) {
+            return kOk;
+        }
+        const MbrNode& nd = nodes[static_cast<size_t>(nid)];
+        const size_t pk = std::max(nd.branch_len, static_cast<size_t>(nd.transient_peak));
+        if (pk > max_components) {
+            last_budget_branches = pk;
+            return kErrBudget;
+        }
+        return kOk;
+    }
 
     inline uint64_t state_bytes(const MbrState& s, const std::string& key) const noexcept {
         return sizeof(StateEntry)
@@ -2002,6 +2197,10 @@ inline int32_t resolve_one(
     std::vector<MbrBranch>& out_branches,
     size_t& out_peak
 ) {
+    if (store.work_limit > 0U && store.work_count >= store.work_limit) {
+        store.work_count += 1U;
+        return kErrWorkBudget;
+    }
     const size_t n = store.n_qubits;
     const size_t nw = store.nw;
     size_t n_nw = 0U, three_n = 0U, three_nw = 0U;
@@ -2133,10 +2332,13 @@ inline int32_t resolve_one(
 
     if (!is_clifford_sorted(O)) {
         store.splits += 1U;
+        bool work_exceeded = false;
         const SplitEntry sp = choose_split_sorted(
             O, 5U, &store.split_cache,
-            &store.subcache_hits, &store.subcache_misses, &store.bytes_estimate
+            &store.subcache_hits, &store.subcache_misses, &store.bytes_estimate,
+            &store.work_count, store.work_limit, &work_exceeded
         );
+        if (work_exceeded) return kErrWorkBudget;
         MbrPauli A;
         bool has_A = false;
         for (size_t j = 0; j < indef.size(); ++j) {
@@ -2157,7 +2359,10 @@ inline int32_t resolve_one(
         std::vector<MbrBranch> res;
         size_t peak = 0U;
         for (uint8_t mm = 0U; mm < 2U; ++mm) {
-            if (leaf_limit > 0U && res.size() >= leaf_limit) return kErrBudget;
+            if (leaf_limit > 0U && res.size() >= leaf_limit) {
+                store.last_budget_branches = res.size() + 1U;
+                return kErrBudget;
+            }
             MbrState qc = store.state_pool[state_id].state;
             MbrComplex f = apply_project(qc, A.x.data(), A.z.data(), A.kappa, mm);
             if (std::fabs(cabs(f) * kSqrt2 - 1.0) >= 1e-9) {
@@ -2171,6 +2376,7 @@ inline int32_t resolve_one(
                 store.subcache_hits += 1U;
                 const std::vector<MbrBranch>& sub = it->second;
                 if (leaf_limit > 0U && res.size() + sub.size() > leaf_limit) {
+                    store.last_budget_branches = res.size() + sub.size();
                     return kErrBudget;
                 }
                 for (const MbrBranch& b : sub) {
@@ -2185,6 +2391,7 @@ inline int32_t resolve_one(
                 const int32_t rc = resolve_one(store, qc_id, pend, pk, rem, sub, sub_peak);
                 if (rc != kOk) return rc;
                 if (leaf_limit > 0U && res.size() + sub.size() > leaf_limit) {
+                    store.last_budget_branches = res.size() + sub.size();
                     return kErrBudget;
                 }
                 const uint64_t add_bytes = 64U + rkey.aux.capacity()
@@ -2204,7 +2411,11 @@ inline int32_t resolve_one(
         return kOk;
     }
 
-    // Clifford base case
+    // Clifford base case (one leaf of the resolve step)
+    store.work_count += 1U;
+    if (store.work_limit > 0U && store.work_count > store.work_limit) {
+        return kErrWorkBudget;
+    }
     const size_t r = indef.size();
     std::vector<uint8_t> mu1(r, 0U);
     std::map<std::pair<size_t, size_t>, uint8_t> mu2;
@@ -2298,6 +2509,10 @@ inline int32_t resolve_branches(
         if (it != store.resolve_cache.end()) {
             store.subcache_hits += 1U;
             const std::vector<MbrBranch>& sub = it->second;
+            if (leaf_limit > 0U && sub.size() > leaf_limit) {
+                store.last_budget_branches = sub.size();
+                return kErrBudget;
+            }
             for (const MbrBranch& sb : sub) {
                 raw_out.push_back({cmul(br.w, sb.w), sb.state_id});
             }
@@ -2324,6 +2539,7 @@ inline int32_t resolve_branches(
     if (mrc != kOk) return mrc;
     if (!in_branches.empty() && out_merged.empty()) return kErrFloatDrift;
     if (store.max_components > 0U && out_merged.size() > store.max_components) {
+        store.last_budget_branches = out_merged.size();
         return kErrBudget;
     }
     out_peak = static_cast<uint32_t>(std::min<size_t>(peak, std::numeric_limits<uint32_t>::max()));
@@ -2396,7 +2612,7 @@ inline bool find_absorb_pauli(
         size_t neg_piv = basis.size();
         std::vector<int8_t> evs(basis.size(), 0);
         for (size_t i = 0; i < basis.size(); ++i) {
-            evs[i] = store.cached_definite(st_id, basis[i].x.data(), basis[i].z.data(), basis[i].kappa);
+            evs[i] = definite(store.state_pool[st_id].state, basis[i].x.data(), basis[i].z.data(), basis[i].kappa);
             if (evs[i] < 0 && neg_piv == basis.size()) {
                 neg_piv = i;
             }
@@ -2426,23 +2642,65 @@ inline bool find_absorb_pauli(
     return false;
 }
 
-inline double branches_norm2(MbrStore& store, const std::vector<MbrBranch>& lst) {
+inline int32_t branches_norm2(
+    MbrStore& store, const std::vector<MbrBranch>& lst, double& out_tot
+) {
     double tot = 0.0;
     for (const MbrBranch& b : lst) {
         tot += cabs2(b.w);
     }
     const size_t k = lst.size();
+    const bool cache_zeros = (k <= 32U);
+    std::vector<uint64_t> gx_i, gz_i;
+    std::vector<uint8_t> gk_i;
     for (size_t i = 0; i < k; ++i) {
         const MbrComplex wi_conj = cconj(lst[i].w);
+        const uint32_t id_a = lst[i].state_id;
+        const StateEntry& ea = store.state_pool[id_a];
+        bool have_gens_i = false;
         for (size_t j = i + 1U; j < k; ++j) {
-            const MbrComplex ov = store.cached_overlap(lst[i].state_id, lst[j].state_id);
+            store.work_count += 1U;
+            if (store.work_limit > 0U && store.work_count > store.work_limit) {
+                return kErrWorkBudget;
+            }
+            const uint32_t id_b = lst[j].state_id;
+            MbrComplex ov{0.0, 0.0};
+            if (id_a == id_b) {
+                ov = {1.0, 0.0};
+            } else {
+                const StateEntry& eb = store.state_pool[id_b];
+                if (ea.state.d == eb.state.d && ea.state.A == eb.state.A && ea.state.h != eb.state.h) {
+                    continue;
+                }
+                const bool swapped = (eb.key < ea.key);
+                const uint32_t lo = swapped ? id_b : id_a;
+                const uint32_t hi = swapped ? id_a : id_b;
+                const uint64_t okey = (static_cast<uint64_t>(lo) << 32U) | static_cast<uint64_t>(hi);
+                auto it = store.overlap_cache.find(okey);
+                if (it != store.overlap_cache.end()) {
+                    store.subcache_hits += 1U;
+                    ov = swapped ? cconj(it->second) : it->second;
+                } else {
+                    store.subcache_misses += 1U;
+                    if (!have_gens_i) {
+                        generators(ea.state, gx_i, gz_i, gk_i);
+                        have_gens_i = true;
+                    }
+                    ov = overlap_with_gens(ea.state, gx_i.data(), gz_i.data(), gk_i.data(), eb.state);
+                    if (cache_zeros || ov.re != 0.0 || ov.im != 0.0) {
+                        store.overlap_cache.emplace(okey, swapped ? cconj(ov) : ov);
+                        store.bytes_estimate += 64U + sizeof(MbrComplex);
+                    }
+                }
+            }
             if (ov.re != 0.0 || ov.im != 0.0) {
                 const MbrComplex prod = cmul(cmul(wi_conj, lst[j].w), ov);
                 tot += 2.0 * prod.re;
             }
         }
     }
-    return tot;
+    out_tot = tot;
+    return kOk;
 }
 
 inline int32_t store_meas_or_peek(
@@ -2472,16 +2730,24 @@ inline int32_t store_meas_or_peek(
         PeekKey pkey{node_id, event_id};
         auto pit = store.peek.find(pkey);
         if (pit != store.peek.end()) {
+            if (store.max_components > 0U && static_cast<size_t>(pit->second.peak) > store.max_components) {
+                store.last_budget_branches = static_cast<size_t>(pit->second.peak);
+                return kErrBudget;
+            }
             store.transitions_hit[kKindPeek] += 1U;
-            out_p0 = pit->second;
+            out_p0 = pit->second.p0;
             return kOk;
         }
     } else {
         MeasKey mkey{node_id, event_id, kind};
         auto mit = store.meas.find(mkey);
         if (mit != store.meas.end()) {
-            store.transitions_hit[kind] += 1U;
             const MeasEntry& me = mit->second;
+            int32_t cap_rc = store.check_node_cap(me.child0);
+            if (cap_rc != kOk) return cap_rc;
+            cap_rc = store.check_node_cap(me.child1);
+            if (cap_rc != kOk) return cap_rc;
+            store.transitions_hit[kind] += 1U;
             out_p0 = me.p0;
             *out_child0 = me.child0;
             *out_child1 = me.child1;
@@ -2532,7 +2798,7 @@ inline int32_t store_meas_or_peek(
     if (all_pos || all_neg) {
         const double p0 = all_pos ? 1.0 : 0.0;
         if (is_peek) {
-            store.peek.emplace(PeekKey{node_id, event_id}, p0);
+            store.peek.emplace(PeekKey{node_id, event_id}, PeekEntry{p0, res_peak});
             store.bytes_estimate += 64U;
             store.transitions_new[kKindPeek] += 1U;
             out_p0 = p0;
@@ -2565,7 +2831,7 @@ inline int32_t store_meas_or_peek(
     std::vector<uint64_t> qx, qz;
     if (find_absorb_pauli(store, working_branches, working_pend, mx, mz, qx, qz)) {
         if (is_peek) {
-            store.peek.emplace(PeekKey{node_id, event_id}, 0.5);
+            store.peek.emplace(PeekKey{node_id, event_id}, PeekEntry{0.5, res_peak});
             store.bytes_estimate += 64U;
             store.transitions_new[kKindPeek] += 1U;
             out_p0 = 0.5;
@@ -2590,6 +2856,7 @@ inline int32_t store_meas_or_peek(
         if (mrc != kOk) return mrc;
         if (b0.empty()) return kErrFloatDrift;
         if (store.max_components > 0U && b0.size() > store.max_components) {
+            store.last_budget_branches = b0.size();
             return kErrBudget;
         }
         const uint32_t peak0 = std::max(res_peak, static_cast<uint32_t>(b0.size()));
@@ -2638,8 +2905,12 @@ inline int32_t store_meas_or_peek(
         if (mrc != kOk) return mrc;
     }
 
-    const double p0 = branches_norm2(store, b0);
-    const double p1 = branches_norm2(store, b1);
+    double p0 = 0.0;
+    double p1 = 0.0;
+    const int32_t n0_rc = branches_norm2(store, b0, p0);
+    if (n0_rc != kOk) return n0_rc;
+    const int32_t n1_rc = branches_norm2(store, b1, p1);
+    if (n1_rc != kOk) return n1_rc;
     if (!std::isfinite(p0) || !std::isfinite(p1) || p0 < -1e-12 || p1 < -1e-12
         || std::fabs(p0 + p1 - 1.0) > kDriftTol) {
         return kErrFloatDrift;
@@ -2663,7 +2934,7 @@ inline int32_t store_meas_or_peek(
         : (!has1 ? 1.0 : std::min(p0_norm, 1.0 - kImpossibleProb));
 
     if (is_peek) {
-        store.peek.emplace(PeekKey{node_id, event_id}, p0_out);
+        store.peek.emplace(PeekKey{node_id, event_id}, PeekEntry{p0_out, res_peak});
         store.bytes_estimate += 64U;
         store.transitions_new[kKindPeek] += 1U;
         out_p0 = p0_out;
@@ -2672,8 +2943,10 @@ inline int32_t store_meas_or_peek(
 
     if ((has0 && b0.empty()) || (has1 && b1.empty())) return kErrFloatDrift;
     if (store.max_components > 0U) {
-        if ((has0 && b0.size() > store.max_components)
-            || (has1 && b1.size() > store.max_components)) {
+        const size_t n0 = has0 ? b0.size() : 0U;
+        const size_t n1 = has1 ? b1.size() : 0U;
+        if (n0 > store.max_components || n1 > store.max_components) {
+            store.last_budget_branches = std::max(n0, n1);
             return kErrBudget;
         }
     }
@@ -2878,6 +3151,8 @@ inline int32_t store_step_rotations_inner(
     const TransKey tkey{node_id, event_id, sign_bits, kind};
     auto tit = st.trans.find(tkey);
     if (tit != st.trans.end()) {
+        const int32_t cap_rc = st.check_node_cap(tit->second);
+        if (cap_rc != kOk) return cap_rc;
         st.transitions_hit[kind] += 1U;
         out_child = tit->second;
         return kOk;
@@ -2951,6 +3226,8 @@ inline int32_t store_step_qturns_inner(
     const TransKey tkey{node_id, event_id, sign_bits, kind};
     auto tit = st.trans.find(tkey);
     if (tit != st.trans.end()) {
+        const int32_t cap_rc = st.check_node_cap(tit->second);
+        if (cap_rc != kOk) return cap_rc;
         st.transitions_hit[kind] += 1U;
         out_child = tit->second;
         return kOk;
@@ -3299,8 +3576,12 @@ inline int32_t store_meas_resolved(
     const MeasKey mkey{node_id, event_id, kind};
     auto mit = store.meas.find(mkey);
     if (mit != store.meas.end()) {
-        store.transitions_hit[kind] += 1U;
         const MeasEntry& me = mit->second;
+        int32_t cap_rc = store.check_node_cap(me.child0);
+        if (cap_rc != kOk) return cap_rc;
+        cap_rc = store.check_node_cap(me.child1);
+        if (cap_rc != kOk) return cap_rc;
+        store.transitions_hit[kind] += 1U;
         out.p0 = me.p0;
         out.child0 = me.child0;
         out.child1 = me.child1;
@@ -3908,6 +4189,40 @@ int32_t mbr_store_set_max_components(void* store, size_t max_components) {
     }
 }
 
+int32_t mbr_store_set_work_limit(void* store, uint64_t work_limit) {
+    try {
+        if (store == nullptr) return mbr::kErrInvalidArg;
+        mbr::MbrStore* st = mbr::store_of(store);
+        if (work_limit == 0U) {
+            st->work_limit = 0U;
+        } else {
+            const uint64_t rem = std::numeric_limits<uint64_t>::max() - st->work_count;
+            st->work_limit = (work_limit > rem)
+                ? std::numeric_limits<uint64_t>::max()
+                : (st->work_count + work_limit);
+        }
+        return mbr::kOk;
+    } catch (...) {
+        return mbr::kErrInvalidArg;
+    }
+}
+
+int32_t mbr_store_work_info(
+    const void* store, uint64_t* out_work_count, size_t* out_last_budget_branches
+) {
+    try {
+        if (store == nullptr || out_work_count == nullptr || out_last_budget_branches == nullptr) {
+            return mbr::kErrInvalidArg;
+        }
+        const mbr::MbrStore* st = mbr::store_of(store);
+        *out_work_count = st->work_count;
+        *out_last_budget_branches = st->last_budget_branches;
+        return mbr::kOk;
+    } catch (...) {
+        return mbr::kErrInvalidArg;
+    }
+}
+
 int32_t mbr_store_node_count(const void* store, size_t* out_count) {
     try {
         if (store == nullptr || out_count == nullptr) return mbr::kErrInvalidArg;
@@ -4158,6 +4473,7 @@ int32_t mbr_store_node_from_branches(
         if (mrc != mbr::kOk) return mrc;
         if (merged.empty()) return mbr::kErrInvalidArg;
         if (st->max_components > 0U && merged.size() > st->max_components) {
+            st->last_budget_branches = merged.size();
             return mbr::kErrBudget;
         }
         const uint32_t peak = static_cast<uint32_t>(merged.size());
@@ -4438,6 +4754,8 @@ int32_t mbr_batch_step_rotations(
             const mbr::TransKey tkey{nid, event_id, sb, kind};
             auto tit = st->trans.find(tkey);
             if (tit != st->trans.end()) {
+                const int32_t cap_rc = st->check_node_cap(tit->second);
+                if (cap_rc != mbr::kOk) return cap_rc;
                 st->transitions_hit[kind] += 1U;
                 out.cid = tit->second;
                 out.peak = st->node_peak_i16(out.cid);
@@ -4601,6 +4919,8 @@ int32_t mbr_batch_step_qturns(
             const mbr::TransKey tkey{nid, event_id, sb, kind};
             auto tit = st->trans.find(tkey);
             if (tit != st->trans.end()) {
+                const int32_t cap_rc = st->check_node_cap(tit->second);
+                if (cap_rc != mbr::kOk) return cap_rc;
                 st->transitions_hit[kind] += 1U;
                 out.cid = tit->second;
                 out.peak = st->node_peak_i16(out.cid);

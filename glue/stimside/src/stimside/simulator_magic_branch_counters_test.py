@@ -22,7 +22,7 @@ from stimside._native import branch_kernels as bk
 from stimside import simulator_magic as sm
 
 
-EXPECTED_14_KEYS: frozenset[str] = frozenset(
+EXPECTED_18_KEYS: frozenset[str] = frozenset(
     {
         "store_nodes",
         "store_bytes_estimate",
@@ -38,6 +38,10 @@ EXPECTED_14_KEYS: frozenset[str] = frozenset(
         "meas_forked",
         "branches_hist",
         "faults_realized",
+        "engine_used",
+        "probe",
+        "switched_batches",
+        "parked_shots",
     }
 )
 EXPECTED_8_KINDS: frozenset[str] = frozenset(
@@ -54,7 +58,7 @@ def _assert_exact_int(val: Any, label: str) -> None:
 
 
 def _assert_section7_structure(cnt: dict[str, Any]) -> None:
-    assert set(cnt.keys()) == EXPECTED_14_KEYS
+    assert set(cnt.keys()) == EXPECTED_18_KEYS
     for key in (
         "store_nodes",
         "store_bytes_estimate",
@@ -66,8 +70,12 @@ def _assert_section7_structure(cnt: dict[str, Any]) -> None:
         "meas_definite",
         "meas_absorbed",
         "meas_forked",
+        "switched_batches",
+        "parked_shots",
     ):
         _assert_exact_int(cnt[key], key)
+    assert cnt["engine_used"] in ("branches", "terms")
+    assert cnt["probe"] is None or isinstance(cnt["probe"], dict)
     assert cnt["store_nodes"] >= 1
     assert cnt["store_bytes_estimate"] > 0
 
@@ -300,7 +308,13 @@ def test_section7_all_8_transition_kinds_new_hit_and_meas_invariants() -> None:
 
 def test_section7_clifford_absorption_vs_nonclifford_resolve() -> None:
     batch_size = 16
-    sim = MagicsideSimulator(stim.Circuit("H 0\nCX 0 1\nM 0 1\n"), batch_size=batch_size, seed=8201, _engine="branches")
+    sim = MagicsideSimulator(
+        stim.Circuit("H 0\nCX 0 1\nM 0 1\n"),
+        batch_size=batch_size,
+        seed=8201,
+        _engine="branches",
+        _probe=False,
+    )
     sim.run()
     c1 = sim._branch_counters()
     _assert_section7_structure(c1)
@@ -606,21 +620,23 @@ def test_benchmark_bench_magic_suite_jsonl_sc_and_rand(tmp_path: Path) -> None:
             assert met["faults_by_type"]["L"] is None
             bc = met["branch_counters"]
             assert isinstance(bc, dict)
-            assert set(bc.keys()) == EXPECTED_14_KEYS
+            assert set(bc.keys()) == EXPECTED_18_KEYS
             assert set(bc["transitions_new"].keys()) == EXPECTED_8_KINDS
             assert set(bc["transitions_hit"].keys()) == EXPECTED_8_KINDS
             assert set(bc["faults_realized"].keys()) == EXPECTED_3_FAULTS
+            assert bc["engine_used"] == "branches"
+            assert isinstance(bc["probe"], dict) and bc["probe"]["tripped"] is False
         else:
             assert met["store_states"] is None
             assert met["peak_branches"] is None
             assert met["faults_by_type"] is None
             assert met["branch_counters"] is None
 
-    # 2. rand suite via --json-lines alias: live ok + branch failed cleanly on max_components=4096.
+    # 2. rand suite via --json-lines alias: branch probe trips on rand_n12 and hands off to terms.
     rand_jsonl = tmp_path / "rand.jsonl"
     res_rand = _run_bench_subprocess(src_dir, script, ["rand", "--reps", "1", "--json-lines", str(rand_jsonl)])
     assert res_rand.returncode == 0, f"stdout={res_rand.stdout}\nstderr={res_rand.stderr}"
-    assert "FAILED (QueryBudgetExceededError)" in res_rand.stdout
+    assert "FAILED" not in res_rand.stdout
 
     rand_recs = [json.loads(line) for line in rand_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert len(rand_recs) == 2
@@ -631,14 +647,15 @@ def test_benchmark_bench_magic_suite_jsonl_sc_and_rand(tmp_path: Path) -> None:
 
     rb = by_engine["magicside_branches"]
     assert rb["schema"] == "stimside-paper-results/1"
-    assert rb["status"] == "failed"
-    assert "QueryBudgetExceededError" in rb["error"]
-    assert rb["run"]["shots"] == 0
-    assert rb["metrics"]["shots_per_s"] is None
-    assert rb["metrics"]["steady_shots_per_s"] is None
-    assert rb["metrics"]["peak_branches"] == 4096
+    assert rb["status"] == "ok"
+    assert rb["run"]["shots"] > 0
+    assert rb["metrics"]["shots_per_s"] > 0.0
+    assert rb["metrics"]["steady_shots_per_s"] > 0.0
     assert isinstance(rb["metrics"]["store_states"], int) and rb["metrics"]["store_states"] >= 1
-    assert set(rb["metrics"]["branch_counters"].keys()) == EXPECTED_14_KEYS
+    rb_bc = rb["metrics"]["branch_counters"]
+    assert set(rb_bc.keys()) == EXPECTED_18_KEYS
+    assert rb_bc["engine_used"] == "terms"
+    assert isinstance(rb_bc["probe"], dict) and rb_bc["probe"]["tripped"] is True
 
     # 3. Hostile CLI arguments exit with rc == 2.
     res_bad_reps = _run_bench_subprocess(src_dir, script, ["sc", "--reps", "0"])
@@ -719,7 +736,7 @@ def test_benchmark_compare_magic_engines_cli_synthetic(tmp_path: Path) -> None:
     assert report["terms"]["shots_per_s"] > 0.0
     assert report["branches"]["shots_per_s"] > 0.0
     cnt = report["branches"]["counters"]
-    assert set(cnt.keys()) == EXPECTED_14_KEYS
+    assert set(cnt.keys()) == EXPECTED_18_KEYS
     assert set(cnt["transitions_new"].keys()) == EXPECTED_8_KINDS
     assert set(cnt["transitions_hit"].keys()) == EXPECTED_8_KINDS
     assert set(cnt["faults_realized"].keys()) == EXPECTED_3_FAULTS

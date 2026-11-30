@@ -283,10 +283,13 @@ def test_is_clifford_and_choose_split_edge_cases() -> None:
     lam20, d20 = bk.choose_split(rm20_bad)
     assert d20 == 1 and lam20 > 0
 
-    # r > 20 (r = 21 and r = 25): Plan §2.6 skips Mobius test -> returns False.
+    # IP1: Clifford test uses GF(2) span rank (not highest variable index).
+    # Shifted RM(3, 4) has max bit index 21 but rank 4 <= 20 -> Clifford (True).
     rm21 = [x << 17 for x in range(1, 16)]
     assert max(rm21).bit_length() == 21
-    assert bk.is_clifford(rm21) is False
+    assert bk.is_clifford(rm21) is True
+    # Rank > 20 (21 independent singletons) -> False.
+    assert bk.is_clifford([1 << k for k in range(21)]) is False
     # 1-split GHZ-like parity set with r = 25: {bit0, bit0|bit1, ..., bit0|bit24} collapses in 1 split
     # because quotient by bit0? Wait: bit0 | bit_j with lam = 1 leaves bit_j (24 singletons);
     # instead pairs {1, 1|(1<<24)} collapse with lam = 1|(1<<24) or {1<<k, (1<<k)|(1<<24)} with lam = 1<<24!

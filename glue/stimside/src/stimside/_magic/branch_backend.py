@@ -176,6 +176,27 @@ class _SharedBranchStore:
                 finally:
                     self._busy, self._busy_tid = prev_busy, prev_tid
 
+    def set_work_limit(self, limit: int) -> None:
+        lim = int(limit)
+        with self.lock:
+            self._check_not_poisoned()
+            prev_busy, prev_tid = self._busy, self._busy_tid
+            self._busy, self._busy_tid = True, threading.get_ident()
+            try:
+                self.native.set_work_limit(lim)
+            finally:
+                self._busy, self._busy_tid = prev_busy, prev_tid
+
+    def work_info(self) -> tuple[int, int]:
+        with self.lock:
+            self._check_not_poisoned()
+            prev_busy, prev_tid = self._busy, self._busy_tid
+            self._busy, self._busy_tid = True, threading.get_ident()
+            try:
+                return self.native.work_info()
+            finally:
+                self._busy, self._busy_tid = prev_busy, prev_tid
+
     def clear_inplace(self) -> None:
         """Reset trie and Python caches in-place (caller must verify sole ownership at batch start)."""
         with self.lock:
