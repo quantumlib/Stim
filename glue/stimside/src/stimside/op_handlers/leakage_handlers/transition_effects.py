@@ -298,9 +298,16 @@ def exec_leakage_swap(
     tss._do_bare_instruction(
         stim.CircuitInstruction(op.name, op.targets_copy(), op.gate_args_copy())
     )
+    alive = getattr(tss, "_alive", None)
     targets = [t.qubit_value for t in op.targets_copy()]
-    for q0, q1 in zip(targets[::2], targets[1::2]):
-        state[[q0, q1]] = state[[q1, q0]]
+    if alive is None:
+        for q0, q1 in zip(targets[::2], targets[1::2]):
+            state[[q0, q1]] = state[[q1, q0]]
+    elif bool(alive.any()):
+        for q0, q1 in zip(targets[::2], targets[1::2]):
+            tmp = state[q0, alive].copy()
+            state[q0, alive] = state[q1, alive]
+            state[q1, alive] = tmp
 
 
 def meas_basis(op_name: str) -> Any:

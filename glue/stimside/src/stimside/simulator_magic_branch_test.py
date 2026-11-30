@@ -2508,3 +2508,233 @@ def test_v16_ip5_sparse_noise_pauli_channels_exact_dm() -> None:
     n_tot = B * n_b
     z = (cnts / n_tot - exact_probs) / np.sqrt(exact_probs * (1.0 - exact_probs) / n_tot)
     assert float(np.max(np.abs(z))) < 3.5, f"max |z|={np.max(np.abs(z)):.2f}, z={z}"
+
+
+def test_v17_ip6_early_stop_exact_zeroing_lockstep_and_sampler() -> None:
+    """V17 (fast): early stop bit-identical kept shots, explicit zeroing, lockstep, switch, and MagicsideSampler."""
+    import sinter  # type: ignore[import-untyped]
+    from stimside.sampler_magic import MagicsideSampler
+
+    # 1. Without handler: inverted measurements, readout flip noise, MPAD 1, HERALDED_ERASE, noise around DETECTOR.
+    circ = stim.Circuit("""
+        R 0 1 2 3
+        H 0 1 2 3
+        X_ERROR(0.15) 0 1
+        I[T] 0 1
+        M(0.1) !0
+        DETECTOR rec[-1]
+        X_ERROR(0.15) 1 2
+        I[CCZ] 0 1 2
+        CX 1 2
+        M(0.2) !1
+        DETECTOR rec[-1]
+        MPAD(0.3) 1
+        HERALDED_ERASE(0.25) 2
+        I[T] 2 3
+        H 0 1 2 3
+        M(0.25) !2 !3
+        DETECTOR rec[-2] rec[-1]
+        OBSERVABLE_INCLUDE(0) rec[-1] rec[-2]
+    """)
+    B = 256
+    # Test both index-list and bool-mask forms, plus partial postselection (detectors 0 and 1 only).
+    for ps_arg, ps_indices in (
+        ([0, 1, 2], [0, 1, 2]),
+        (np.array([True, True, False], dtype=np.bool_), [0, 1]),
+    ):
+        s_full = MagicsideSimulator(circ, batch_size=B, seed=1701, _engine="branches", _probe=False)
+        s_eb = MagicsideSimulator(circ, batch_size=B, seed=1701, _engine="branches", _probe=False, _postselected_detectors=ps_arg)
+        s_et = MagicsideSimulator(circ, batch_size=B, seed=1701, _engine="terms", _lockstep=True, _postselected_detectors=ps_arg)
+        s_en = MagicsideSimulator(circ, batch_size=B, seed=1701, _engine="terms", _lockstep=False, _postselected_detectors=ps_arg)
+        tot_parked = 0
+        for k in range(3):
+            if k:
+                s_full.clear(); s_eb.clear(); s_et.clear(); s_en.clear()
+            s_full.run(); s_eb.run(); s_et.run(); s_en.run()
+            rf, df, of = s_full.get_final_measurement_records(), s_full.get_detector_flips(), s_full.get_observable_flips()
+            rb, db, ob = s_eb.get_final_measurement_records(), s_eb.get_detector_flips(), s_eb.get_observable_flips()
+            rt, dt, ot = s_et.get_final_measurement_records(), s_et.get_detector_flips(), s_et.get_observable_flips()
+            assert np.array_equal(rb, rt) and np.array_equal(db, dt) and np.array_equal(ob, ot)
+            pk = s_eb._get_parked_mask()
+            assert np.array_equal(pk, s_et._get_parked_mask())
+            assert not s_full._get_parked_mask().any()
+            tot_parked += int(pk.sum())
+            # Exact kept-shot set & bit-identical records/detectors/observables
+            fired_ps = df[:, ps_indices].any(axis=1)
+            assert np.array_equal(pk, fired_ps)
+            kept = ~pk
+            assert np.array_equal(rf[kept], rb[kept])
+            assert np.array_equal(df[kept], db[kept])
+            assert np.array_equal(of[kept], ob[kept])
+            # Parked shots: fired detector reported, ALL later records, detectors, and observables strictly zero
+            # Measurement column counts right after det 0, det 1, det 2 are 1, 2, 6.
+            meas_after_det = [1, 2, 6]
+            for s in np.flatnonzero(pk).tolist():
+                first_d = next(d for d in ps_indices if df[s, d])
+                assert db[s, first_d] == True
+                assert not db[s, first_d + 1:].any()
+                assert not rb[s, meas_after_det[first_d]:].any()
+                assert not ob[s].any()
+            # Non-lockstep term engine with early stop also flags parked shots and zeros post-stop bits.
+            pk_n = s_en._get_parked_mask()
+            dn, rn, on = s_en.get_detector_flips(), s_en.get_final_measurement_records(), s_en.get_observable_flips()
+            for s in np.flatnonzero(pk_n).tolist():
+                first_d = next(d for d in ps_indices if dn[s, d])
+                assert not dn[s, first_d + 1:].any()
+                assert not rn[s, meas_after_det[first_d]:].any()
+                assert not on[s].any()
+        assert tot_parked > 0
+        assert s_eb._branch_counters()["parked_shots"] == tot_parked
+
+    # 2. Leakage handler: lockstep branch == terms with early stop ON across transitions, swap, projection, MPAD.
+    circ_leak = stim.Circuit("""
+        R 0 1 2 3
+        H 0 1 2 3
+        I[LEAKAGE_TRANSITION_1: (0.15, U-->2)] 0 1 2 3
+        X_ERROR(0.15) 0 1
+        I[T] 0
+        M[LEAKAGE_PROJECTION_Z: (0.05, 0) (0.95, 1) (0.8, 2)] 0
+        DETECTOR rec[-1]
+        II[LEAKAGE_TRANSITION_2: (0.2, U_2-->2_D)] 1 2
+        SWAP[LEAKAGE_SWAP] 1 3
+        DEPOLARIZE2(0.15) 1 2
+        I[CCZ] 1 2 3
+        MPAD[LEAKAGE_MEASUREMENT: (0.1, U) (0.9, 2): 1 2] 0 0
+        DETECTOR rec[-1]
+        H 1 2 3
+        M[LEAKAGE_PROJECTION_Z: (0.0, 0) (1.0, 1) (0.5, 2)] 1 2 3
+        DETECTOR rec[-1]
+        OBSERVABLE_INCLUDE(0) rec[-2] rec[-3]
+    """)
+    for fl in (True, False):
+        sb = MagicsideSimulator(
+            circ_leak, op_handler=LeakageUint8Magic(fast_leakage=fl), batch_size=128, seed=1702,
+            record_unleaked_to_leaked=True, _engine="branches", _probe=False, _postselected_detectors=[0, 1],
+        )
+        st = MagicsideSimulator(
+            circ_leak, op_handler=LeakageUint8Magic(fast_leakage=fl), batch_size=128, seed=1702,
+            record_unleaked_to_leaked=True, _engine="terms", _lockstep=True, _postselected_detectors=[0, 1],
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            for k in range(2):
+                if k:
+                    sb.clear(); st.clear()
+                u2l_b = sb.run()
+                u2l_t = st.run()
+                assert np.array_equal(sb.get_final_measurement_records(), st.get_final_measurement_records())
+                assert np.array_equal(sb.get_detector_flips(), st.get_detector_flips())
+                assert np.array_equal(sb.get_observable_flips(), st.get_observable_flips())
+                assert np.array_equal(sb._get_parked_mask(), st._get_parked_mask())
+                assert u2l_b is not None and u2l_t is not None
+                assert all(np.array_equal(a, b) for a, b in zip(u2l_b, u2l_t))
+
+    # 3. IP11 sampling switch + IP6 early stop: tripped batch equals cap-free early-stop run bit-for-bit.
+    circ_sw = stim.Circuit("""
+        R 0 1 2 3 4
+        H 0 1 2 3 4
+        X_ERROR(0.2) 0
+        I[T] 0
+        H 0
+        M 0
+        DETECTOR rec[-1]
+        I[T] 1 2 3 4
+        CX 1 2 3 4 2 3
+        DEPOLARIZE1(0.05) 1 2 3 4
+        H 1 2 3 4
+        I[T] 1 2 3 4
+        H 1 2 3 4
+        M 1 2 3 4
+        DETECTOR rec[-1]
+        OBSERVABLE_INCLUDE(0) rec[-2]
+    """)
+    s_ref = MagicsideSimulator(circ_sw, batch_size=32, seed=1703, max_components=4096, _engine="branches", _probe=False, _postselected_detectors=[0, 1])
+    s_cap = MagicsideSimulator(circ_sw, batch_size=32, seed=1703, max_components=2, _engine="branches", _probe=False, _postselected_detectors=[0, 1])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", sm.MagicsideEngineWarning)
+        s_ref.run()
+        s_cap.run()
+    assert np.array_equal(s_cap.get_final_measurement_records(), s_ref.get_final_measurement_records())
+    assert np.array_equal(s_cap.get_detector_flips(), s_ref.get_detector_flips())
+    assert np.array_equal(s_cap._get_parked_mask(), s_ref._get_parked_mask())
+    assert s_cap._branch_counters()["switched_batches"] == 1
+
+    # 4. MagicsideSampler(_early_stop=True) with sinter postselection_mask matches _early_stop=False without loss.
+    c_sinter = _xmem_t(2)
+    ps_mask = np.packbits(np.ones(c_sinter.num_detectors, dtype=np.uint8), bitorder="little")
+    dem = stim.DetectorErrorModel()
+    for d in range(c_sinter.num_detectors):
+        tgs = [stim.target_relative_detector_id(d)]
+        if d == 0:
+            tgs.append(stim.target_logical_observable_id(0))
+        dem.append("error", 0.01, tgs)
+    task = sinter.Task(circuit=c_sinter, detector_error_model=dem, postselection_mask=ps_mask)
+    prev_eng = sm._BRANCH_ENGINE
+    try:
+        sm._BRANCH_ENGINE = True
+        st_full = MagicsideSampler(dem_decoder="pymatching", batch_size=128, seed=1704, _early_stop=False).compiled_sampler_for_task(task).sample(512)
+        st_early = MagicsideSampler(dem_decoder="pymatching", batch_size=128, seed=1704, _early_stop=True).compiled_sampler_for_task(task).sample(512)
+    finally:
+        sm._BRANCH_ENGINE = prev_eng
+    assert st_full.shots == st_early.shots == 512
+    assert st_full.discards == st_early.discards
+    assert st_full.errors == st_early.errors
+
+
+@pytest.mark.slow
+def test_v17_ip6_early_stop_leakage_distribution_agreement() -> None:
+    """V17 (slow): with LeakageUint8Magic(fast_leakage=True), kept-shot distribution agrees with full run."""
+    circ_l = stim.Circuit("""
+        R 0 1 2 3
+        H 0 1 2 3
+        I[LEAKAGE_TRANSITION_1: (0.08, U-->2)] 0 1 2 3
+        DEPOLARIZE1(0.06) 0 1 2 3
+        I[CCZ] 0 1 2
+        CX 0 3
+        M[LEAKAGE_PROJECTION_Z: (0.02, 0) (0.98, 1) (0.85, 2)] 3
+        DETECTOR rec[-1]
+        I[LEAKAGE_TRANSITION_1: (0.08, U-->2)] 0 1 2
+        DEPOLARIZE2(0.06) 0 1
+        I[T] 0 1
+        H 0 1 2
+        M[LEAKAGE_PROJECTION_Z: (0.0, 0) (1.0, 1) (0.5, 2)] 0 1 2
+        DETECTOR rec[-1]
+        OBSERVABLE_INCLUDE(0) rec[-2] rec[-3]
+    """)
+    B, NB = 4096, 16  # 65,536 shots
+    res = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        for early, sd in ((False, 1710), (True, 1711)):
+            sim = MagicsideSimulator(
+                circ_l, op_handler=LeakageUint8Magic(fast_leakage=True), batch_size=B, seed=sd,
+                record_unleaked_to_leaked=True, _engine="branches", _probe=False,
+                _postselected_detectors=([0, 1] if early else None),
+            )
+            kept_n = 0
+            obs_err = 0
+            leak_tot = 0
+            for k in range(NB):
+                if k:
+                    sim.clear()
+                u2l = sim.run()
+                assert u2l is not None
+                leak_tot += sum(len(a) for a in u2l)
+                df = sim.get_detector_flips()
+                of = sim.get_observable_flips()
+                kept = ~df.any(axis=1)
+                kept_n += int(kept.sum())
+                obs_err += int(of[kept, 0].sum())
+            res[early] = (kept_n, obs_err, leak_tot)
+    n_tot = B * NB
+    # Kept rate and conditional observable error rate must agree statistically (|z| < 3.5)
+    k0, e0, l0 = res[False]
+    k1, e1, l1 = res[True]
+    p_pool = (k0 + k1) / (2.0 * n_tot)
+    z_keep = abs(k0 / n_tot - k1 / n_tot) / math.sqrt(2.0 * p_pool * (1.0 - p_pool) / n_tot)
+    assert z_keep < 3.5, f"kept rate mismatch: {k0} vs {k1} (z={z_keep:.2f})"
+    pe_pool = (e0 + e1) / (k0 + k1)
+    z_err = abs(e0 / k0 - e1 / k1) / math.sqrt(pe_pool * (1.0 - pe_pool) * (1.0 / k0 + 1.0 / k1))
+    assert z_err < 3.5, f"kept obs err mismatch: {e0}/{k0} vs {e1}/{k1} (z={z_err:.2f})"
+    # Early stop records strictly fewer leaks (parked shots stop leaking after det 0)
+    assert l1 < l0

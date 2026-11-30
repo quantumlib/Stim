@@ -593,6 +593,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         record_unleaked_to_leaked: bool = False, record_leakage_events: bool = False,
         sync_tableside_rng: bool | None = False, atol: float = DEFAULT_ATOL,
         _engine: str | None = None, _probe: bool = True, _lockstep: bool = False,
+        _postselected_detectors: Sequence[int] | NDArray[np.bool_] | None = None,
     ) -> None:
         if not isinstance(circuit, stim.Circuit):
             raise TypeError(f"Expected stim.Circuit, got {type(circuit)!r}")
@@ -696,7 +697,91 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         self._branch_faults_realized: dict[str, int] | None = None
         self._branch_record_trace: bool = False
         self._sparse_exec_plans: dict[str, SparseExecPlan] = {}
+        self._postselected_det_mask: NDArray[np.bool_] | None = self._parse_postselected_detectors(
+            _postselected_detectors
+        )
+        self._obs_after_det: NDArray[np.int32] | None = None
+        self._early_stop_ref: NDArray[np.bool_] | None = None
+        self._alive: NDArray[np.bool_] | None = None
+        self._any_parked: bool = False
+        self._park_det_idx: NDArray[np.int32] | None = None
+        self._det_cursor: int = 0
+        if self._postselected_det_mask is not None:
+            if (
+                self.backend == "QUERY"
+                or self.fault_mode == "SELECTOR"
+                or self._has_fault_realizations_arg
+                or self.sync_tableside_rng
+            ):
+                raise ValueError(
+                    "_postselected_detectors requires backend='STREAM', fault_mode='DIRECT', "
+                    "fault_realizations=None, and sync_tableside_rng=False"
+                )
+            self._init_early_stop_tables()
         self.clear()
+
+    def _parse_postselected_detectors(
+        self, raw: Sequence[int] | NDArray[np.bool_] | None
+    ) -> NDArray[np.bool_] | None:
+        if raw is None:
+            return None
+        n_det = int(self.circuit.num_detectors)
+        if isinstance(raw, np.ndarray) and raw.dtype == np.bool_:
+            if raw.ndim != 1 or raw.shape[0] != n_det:
+                raise ValueError(
+                    f"_postselected_detectors bool mask shape {raw.shape} != ({n_det},)"
+                )
+            return raw.copy() if bool(raw.any()) else None
+        if isinstance(raw, (str, bytes)):
+            raise TypeError(f"Invalid _postselected_detectors type: {type(raw).__name__}")
+        mask = np.zeros(n_det, dtype=np.bool_)
+        for item in raw:
+            idx = coerce_strict_int(item, "_postselected_detectors")
+            if idx < 0 or idx >= n_det:
+                raise ValueError(
+                    f"_postselected_detectors index {idx} out of range for num_detectors={n_det}"
+                )
+            mask[idx] = True
+        return mask if bool(mask.any()) else None
+
+    def _init_early_stop_tables(self) -> None:
+        n_obs = int(self.circuit.num_observables)
+        obs_after = np.zeros(n_obs, dtype=np.int32)
+        det_i = 0
+        for op in self._unrolled_ops:
+            if op.tag == "" and op.name == "DETECTOR":
+                det_i += 1
+            elif op.tag == "" and op.name == "OBSERVABLE_INCLUDE":
+                args = op.gate_args_copy()
+                if args:
+                    k = int(args[0])
+                    if 0 <= k < n_obs:
+                        obs_after[k] = det_i
+        self._obs_after_det = obs_after
+        nsw = self.circuit.num_sweep_bits
+        sw = (
+            (
+                self._sweep_mat[:, :nsw]
+                if self._sweep_mat.shape[1] >= nsw
+                else np.pad(self._sweep_mat, ((0, 0), (0, nsw - self._sweep_mat.shape[1])))
+            )
+            if (self._sweep_mat is not None and self._sweep_mat.shape[1] > 0 and nsw > 0)
+            else None
+        )
+        if self._explicit_ref_sample is not None:
+            self._early_stop_ref = self._explicit_ref_sample.copy()
+        elif self._eff_m2d_mode == "zero":
+            self._early_stop_ref = np.zeros(self.num_measurements, dtype=np.bool_)
+        elif sw is None:
+            self._early_stop_ref = (
+                np.asarray(self.circuit.reference_sample(), dtype=np.bool_)
+                if self._eff_m2d_mode == "stim"
+                else self._compute_noiseless_magic_ref(None)
+            )
+        else:
+            self._early_stop_ref = np.stack(
+                [self._compute_noiseless_magic_ref(sw[s]) for s in range(self.batch_size)], axis=0
+            )
 
     def _want_branch_engine(self) -> bool:
         if self._branch_switched_to_terms or self._branch_fallback_batch_active:
@@ -830,7 +915,10 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
 
     def overwrite_measurement_column(self, index: int, values: NDArray[np.bool_]) -> None:
         """Overwrite measurement record column ``index`` in place."""
-        self._measurement_columns[index][:] = values
+        if self._alive is not None:
+            self._measurement_columns[index][:] = np.asarray(values, dtype=np.bool_) & self._alive
+        else:
+            self._measurement_columns[index][:] = values
 
     def clear(self) -> None:
         """Reset simulator state, RNGs, and batch store for a fresh circuit run.
@@ -855,6 +943,14 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             self._leakage_events = [[] for _ in range(self.batch_size)]
         self._circuit_time = 0
         self._current_op = None
+        self._det_cursor = 0
+        self._any_parked = False
+        if self._postselected_det_mask is not None:
+            self._alive = np.ones(self.batch_size, dtype=np.bool_)
+            self._park_det_idx = np.full(self.batch_size, -1, dtype=np.int32)
+        else:
+            self._alive = None
+            self._park_det_idx = None
         self._used_interactively = self._finished_running_circuit = self._started = False
         if want_branch:
             mc_cap = self._effective_branch_max_components()
@@ -910,6 +1006,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                 self._branch_store,
                 record_trace=self._branch_record_trace,
             )
+            self._branch_batch.alive = None
             self._live_ref_tab = ReferenceCHPTableau(self._eff_nq)
             self._live_frame_events = []
             self.__dict__.pop("_live_store", None)
@@ -997,7 +1094,8 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             h._ensure_batch_size(self.batch_size)
             leak_state = h._state
         hit_shots, hit_outs, last_corr_shots = sample_noise_block(
-            block, self.np_rng, self.batch_size, leak_state
+            block, self.np_rng, self.batch_size, leak_state,
+            alive=(self._alive if self._any_parked else None),
         )
         if block.has_corr:
             self._corr_occurred.fill(False)
@@ -1189,6 +1287,15 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         ps._corr_occurred = np.zeros(probe_batch_size, dtype=np.bool_)
         ps._circuit_time = 0
         ps._current_op = None
+        ps._det_cursor = 0
+        ps._any_parked = False
+        if self._postselected_det_mask is not None:
+            ps._alive = np.ones(probe_batch_size, dtype=np.bool_)
+            ps._park_det_idx = np.full(probe_batch_size, -1, dtype=np.int32)
+            ps._branch_batch.alive = None
+        else:
+            ps._alive = None
+            ps._park_det_idx = None
         ps._used_interactively = False
         ps._finished_running_circuit = False
         ps._started = True
@@ -1218,12 +1325,21 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             self._leakage_events = [[] for _ in range(self.batch_size)]
         self._circuit_time = 0
         self._current_op = None
+        self._det_cursor = 0
+        self._any_parked = False
+        if self._postselected_det_mask is not None:
+            self._alive = np.ones(self.batch_size, dtype=np.bool_)
+            self._park_det_idx = np.full(self.batch_size, -1, dtype=np.int32)
+        else:
+            self._alive = None
+            self._park_det_idx = None
         self._branch_batch = BranchBatch(
             self._eff_nq,
             self.batch_size,
             self._branch_store,
             record_trace=(self._branch_record_trace if restore_trace else False),
         )
+        self._branch_batch.alive = None
         self._log_branch_masses = self._branch_batch.log_mass
         self._live_ref_tab = ReferenceCHPTableau(self._eff_nq)
         self._live_frame_events = []
@@ -1271,6 +1387,12 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                             runner._corr_occurred.fill(False)
                             runner._circuit_time = 0
                             runner._current_op = None
+                            runner._det_cursor = 0
+                            runner._any_parked = False
+                            if self._postselected_det_mask is not None:
+                                runner._alive = np.ones(probe_b, dtype=np.bool_)
+                                runner._park_det_idx = np.full(probe_b, -1, dtype=np.int32)
+                                runner._branch_batch.alive = None
                     else:
                         if i > 0:
                             self._reset_probe_batch_state(restore_trace=False)
@@ -1497,6 +1619,8 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                 self._branch_batch.trace.finalize_reported(
                     stack_measurement_columns(self._measurement_columns, self.batch_size)
                 )
+        if self._alive is not None:
+            self._parked_shots += int(np.count_nonzero(~self._alive))
         self._finished_running_circuit = True
         self._batches_completed += 1
         return self.get_unleaked_to_leaked_records() if self.record_unleaked_to_leaked else None
@@ -1805,6 +1929,16 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         new._leakage_events = [list(ev) for ev in self._leakage_events]
         new._ref_sample_cache = dict(self._ref_sample_cache)
         new._sparse_exec_plans = dict(self._sparse_exec_plans)
+        new._postselected_det_mask = (
+            None if self._postselected_det_mask is None else self._postselected_det_mask.copy()
+        )
+        new._obs_after_det = None if self._obs_after_det is None else self._obs_after_det.copy()
+        new._early_stop_ref = None if self._early_stop_ref is None else self._early_stop_ref.copy()
+        new._alive = None if self._alive is None else self._alive.copy()
+        new._any_parked = self._any_parked
+        new._park_det_idx = None if self._park_det_idx is None else self._park_det_idx.copy()
+        if new._branch_batch is not None:
+            new._branch_batch.alive = new._alive if new._any_parked else None
         if self._shot_np_rngs is not None:
             new._shot_np_rngs = [copy.deepcopy(r) for r in self._shot_np_rngs]
             new.np_rng = (
@@ -2094,13 +2228,14 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
     def apply_pauli(self, pauli: Literal["X", "Y", "Z"], mask: NDArray[np.bool_], p: float = 1.0) -> None:
         if p <= 0.0:
             return
-        eff = mask
+        eff = mask if self._alive is None else (mask & self._alive[None, :])
         if p < 1.0:
-            cnt = int(np.count_nonzero(mask))
+            cnt = int(np.count_nonzero(eff))
             if cnt == 0:
                 return
-            eff = np.zeros(mask.shape, dtype=np.bool_)
-            eff[mask] = self.np_rng.random(cnt) < p
+            sel = eff
+            eff = np.zeros(sel.shape, dtype=np.bool_)
+            eff[sel] = self.np_rng.random(cnt) < p
         self._apply_pauli_mask(pauli, eff)
 
     def _apply_factor_list(self, s: int, fac: CompiledCliffordFactorList, *, inverse: bool = False) -> None:
@@ -2131,6 +2266,8 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         if self._branch_batch is not None:
             probs = [b.prob for b in ch.branches]
             choices = _categorical_batch(probs, self.np_rng, self.batch_size)
+            if self._alive is not None:
+                choices = np.where(self._alive, choices, 0)
             if self._branch_batch.trace is not None:
                 self._branch_batch.trace.record_fault(slot_idx, choices)
             which = choices - 1
@@ -2148,12 +2285,16 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         )
         if engine and self._shot_np_rngs is None and not forced_any:
             which = _categorical_batch(probs, self.np_rng, self.batch_size) - 1
+            if self._alive is not None:
+                which = np.where(self._alive, which, _I32_M1)
         else:
             which = np.full(self.batch_size, -1, dtype=np.int32)
             for s in range(self.batch_size):
                 forced = self._forced_fault_branch(s, slot_idx)
                 rng_s = self._shot_np_rngs[s] if self._shot_np_rngs is not None else self.np_rng
                 c = sample_categorical_branch(probs, rng_s) if forced is None else forced
+                if self._alive is not None and not self._alive[s]:
+                    continue
                 if c > 0 and engine:
                     which[s] = c - 1  # all draws first, then one engine command
                 elif c > 0:
@@ -2201,7 +2342,54 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
     def record_direct_measurements(self, outcomes_per_target: NDArray[np.bool_]) -> None:
         self._cached_m2d = None
         for row in np.asarray(outcomes_per_target, dtype=np.bool_):
-            self._measurement_columns.append(row.copy())
+            col = row.copy()
+            if self._alive is not None:
+                col &= self._alive
+            self._measurement_columns.append(col)
+
+    def _on_shots_parked(self, newly: NDArray[np.bool_]) -> None:
+        if self._branch_batch is not None:
+            return
+        if self._pending_magic:
+            self._flush_magic()
+        empty = ShotExpansion.from_components((), n_qubits=self._eff_nq, merge=False, atol=self.atol)
+        store = self._live_exps
+        for s in np.flatnonzero(newly).tolist():
+            store[s] = empty
+
+    def _on_detector_instruction(self, op: stim.CircuitInstruction) -> None:
+        d = self._det_cursor
+        self._det_cursor = d + 1
+        pmask = self._postselected_det_mask
+        alive = self._alive
+        if (
+            pmask is None
+            or alive is None
+            or d >= pmask.shape[0]
+            or not pmask[d]
+            or not bool(alive.any())
+        ):
+            return
+        ref = self._early_stop_ref
+        assert ref is not None and self._park_det_idx is not None
+        cols = self._measurement_columns
+        n_cols = len(cols)
+        fired = np.zeros(self.batch_size, dtype=np.bool_)
+        for t in op.targets_copy():
+            if t.is_measurement_record_target:
+                idx = n_cols + t.value
+                if ref.ndim == 1:
+                    fired ^= (~cols[idx]) if ref[idx] else cols[idx]
+                else:
+                    fired ^= cols[idx] ^ ref[:, idx]
+        newly = fired & alive
+        if bool(newly.any()):
+            alive[newly] = False
+            self._any_parked = True
+            if self._branch_batch is not None:
+                self._branch_batch.alive = alive
+            self._park_det_idx[newly] = d
+            self._on_shots_parked(newly)
 
     def _do(self, obj: stim.Circuit | stim.CircuitInstruction | stim.CircuitRepeatBlock) -> None:
         for op in unroll_circuit(obj):
@@ -2232,6 +2420,8 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                 self._fire_fault_channel_live(slot_idx, ch)
         elif apply_coords_op(op, self.qubit_coords, self.qubit_tags, self.coords_shifts):
             pass
+        elif op.tag == "" and op.name == "DETECTOR":
+            self._on_detector_instruction(op)
         else:
             self._compiled_op_handler.handle_op(op=op, sss=self)
         self._circuit_time += 1
@@ -2279,19 +2469,25 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             self._branch_batch.apply_magic(op.tag, qs, mask=condition_met_mask)
             return
         arity = 3 if op.tag == "CCZ" else 1
+        alive = self._alive
+        n_alive = self.batch_size if alive is None else int(np.count_nonzero(alive))
+        if n_alive == 0:
+            return
         for g_idx, off in enumerate(range(0, len(qs), arity)):
             grp, mask_g = qs[off : off + arity], condition_met_mask[g_idx]
-            n_act = int(np.count_nonzero(mask_g))
+            eff_g = mask_g if alive is None else (mask_g & alive)
+            n_act = int(np.count_nonzero(eff_g))
             if n_act == 0:
                 continue
-            if n_act == mask_g.size:
+            if n_act == n_alive:
                 self._emit_magic_op(op, grp)
                 continue
             # A block is applied to every shot with chi > 0, so the skipping shots are taken out of
             # the store while this group's block runs and put back unchanged.
             self._flush_magic()
             store = self._live_exps
-            saved = [(int(s), store[int(s)]) for s in np.flatnonzero(~mask_g)]
+            skip_mask = (~eff_g) if alive is None else ((~eff_g) & alive)
+            saved = [(int(s), store[int(s)]) for s in np.flatnonzero(skip_mask)]
             try:
                 for s, _ in saved:
                     store[s] = ShotExpansion.from_components(
@@ -2319,7 +2515,10 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         if name == "MPAD":
             raw = op.targets_copy()
             for gt in raw:
-                self._measurement_columns.append(np.full(self.batch_size, bool(gt.value) ^ bool(gt.is_inverted_result_target), dtype=np.bool_))
+                col = np.full(self.batch_size, bool(gt.value) ^ bool(gt.is_inverted_result_target), dtype=np.bool_)
+                if self._alive is not None:
+                    col &= self._alive
+                self._measurement_columns.append(col)
             args = op.gate_args_copy()
             if raw and args and args[0] > 0.0:
                 self._apply_meas_flip_noise(float(args[0]), len(raw))
@@ -2360,6 +2559,8 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             for q in qs:
                 hk = self.np_rng.random(self.batch_size) < pe
                 pi = self.np_rng.integers(0, 4, size=self.batch_size)
+                if self._alive is not None:
+                    hk &= self._alive
                 xm[q] ^= hk & ((pi == 1) | (pi == 2))
                 zm[q] ^= hk & ((pi == 2) | (pi == 3))
                 self._measurement_columns.append(hk)
@@ -2373,15 +2574,24 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             trace = None if self._branch_batch is None else self._branch_batch.trace
             for q in qs:
                 r = self.np_rng.random(self.batch_size)
-                xm[q] ^= (r >= ci) & (r < cy)
-                zm[q] ^= (r >= cx) & (r < cz)
-                self._measurement_columns.append(r < cz)
+                h_col = r < cz
+                hx = (r >= ci) & (r < cy)
+                hz = (r >= cx) & (r < cz)
+                if self._alive is not None:
+                    h_col &= self._alive
+                    hx &= self._alive
+                    hz &= self._alive
+                xm[q] ^= hx
+                zm[q] ^= hz
+                self._measurement_columns.append(h_col)
                 if trace is not None:
                     ch = np.zeros(self.batch_size, dtype=np.int32)
                     ch[r < ci] = 1
                     ch[(r >= ci) & (r < cx)] = 2
                     ch[(r >= cx) & (r < cy)] = 3
                     ch[(r >= cy) & (r < cz)] = 4
+                    if self._alive is not None:
+                        ch[~self._alive] = 0
                     trace.record_noise(ch)
                     trace.advance_meas_cursor(1)
         self._apply_pauli_masks_xz(xm, zm)
@@ -2394,6 +2604,8 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             apply_sync_meas_flips(self._tab_rngs, self._tab_rngs_x, self._measurement_columns, p_err, num_m)
         else:
             flips = self.np_rng.random((num_m, self.batch_size)) < p_err
+            if self._alive is not None:
+                flips &= self._alive[None, :]
             for k in range(num_m):
                 self._measurement_columns[-num_m + k] ^= flips[k]
 
@@ -2619,7 +2831,10 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                 )
                 m_shots = self._project_substep_batch(rec, negate_cmp=(neg and not gd.is_reset))
             if gd.produces_measurements:
-                self._measurement_columns.append(~m_shots if rep_inv else m_shots.copy())
+                col_m = ~m_shots if rep_inv else m_shots.copy()
+                if self._alive is not None:
+                    col_m &= self._alive
+                self._measurement_columns.append(col_m)
                 if cname == "MPP" and not supp:
                     if p_err > 0.0:
                         self._apply_meas_flip_noise(p_err, 1)
@@ -2682,6 +2897,8 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                 cond = self._read_classical_cond(cl_t)
                 if mask_g is not None:
                     cond = cond & mask_g
+                if self._alive is not None:
+                    cond = cond & self._alive
                 if np.any(cond):
                     if self._branch_batch is not None:
                         self._branch_batch.apply_pauli_1q(q_t, pch, cond, is_fault=False)
@@ -2710,6 +2927,25 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
     ) -> None:
         if mask_g is None:
             advance_ref()
+            return
+        alive = self._alive
+        if alive is not None:
+            act_alive = mask_g & alive
+            skip_alive = (~mask_g) & alive
+            n_act = int(np.count_nonzero(act_alive))
+            n_skip = int(np.count_nonzero(skip_alive))
+            if n_skip == 0:
+                advance_ref()
+                return
+            if n_act == 0:
+                return
+            self._flush_magic()
+            fac = compile_fac()
+            if n_act <= n_skip:
+                self._apply_factor_lists([fac], np.where(act_alive, _I32_0, _I32_M1), False)
+            else:
+                advance_ref()
+                self._apply_factor_lists([fac], np.where(skip_alive, _I32_0, _I32_M1), True)
             return
         n_act = int(np.count_nonzero(mask_g))
         if n_act == mask_g.size:
@@ -2751,6 +2987,8 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                     self._corr_occurred[occ_shots] = True
             else:
                 occ_shots = hit_shots
+            if self._alive is not None and occ_shots.size:
+                occ_shots = occ_shots[self._alive[occ_shots]]
             if trace is not None:
                 ch = np.zeros(self.batch_size, dtype=np.int32)
                 if occ_shots.size:
@@ -2890,6 +3128,16 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                 else:
                     idx_s = np.searchsorted(cond_edges, self.np_rng.random(pos.size), side="right")
                     np.minimum(idx_s, n_out - 1, out=idx_s)
+            if self._alive is not None:
+                a_keep = self._alive[ss]
+                if not bool(a_keep.all()):
+                    gs, ss = gs[a_keep], ss[a_keep]
+                    if idx_s is not None:
+                        idx_s = idx_s[a_keep]
+                    if gs.size == 0:
+                        if trace is not None:
+                            trace.record_noise_zeros(n_grp)
+                        return
             if condition_met_mask is not None:
                 keep = condition_met_mask[gs, ss]
                 if not bool(keep.all()):
@@ -3144,6 +3392,8 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             )
             return
         comb = reset_zero_mask | reset_one_mask
+        if self._alive is not None:
+            comb = comb & self._alive[None, :]
         if not np.any(comb):
             return
         self._flush_magic()
@@ -3241,9 +3491,26 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             else:
                 xor_recs = np.ascontiguousarray(recs ^ np.stack([self._compute_noiseless_magic_ref(sw[s]) for s in range(self.batch_size)], axis=0))
             res = self._m2d_skip_conv.convert(measurements=xor_recs, separate_observables=True)
+        if self._park_det_idx is not None:
+            parked = self._park_det_idx >= 0
+            if bool(parked.any()):
+                dets_z = res[0].copy()
+                obs_z = res[1].copy()
+                p_idx = self._park_det_idx[parked][:, None]
+                if dets_z.shape[1]:
+                    dets_z[parked] &= np.arange(dets_z.shape[1], dtype=np.int32)[None, :] <= p_idx
+                if obs_z.shape[1] and self._obs_after_det is not None:
+                    obs_z[parked] &= self._obs_after_det[None, :] <= p_idx
+                res = (dets_z, obs_z)
         if sweep_bits is None:
             self._cached_m2d = res
         return res
+
+    def _get_parked_mask(self) -> NDArray[np.bool_]:
+        """Per-shot boolean flag of shots parked by early stop in the last batch."""
+        if self._alive is None:
+            return np.zeros(self.batch_size, dtype=np.bool_)
+        return (~self._alive).copy()
 
     def get_detector_flips(
         self, append_observables: bool = False, *, sweep_bits: Any = None, bit_packed: bool = False

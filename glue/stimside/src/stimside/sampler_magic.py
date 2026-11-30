@@ -51,7 +51,13 @@ class _TaskDecoder(LeakageDecoder):
 
 
 class MagicsideSampler(SamplerBase):
-    """Sinter sampler running MagicsideSimulator with an arbitrary OpHandler and LeakageDecoder."""
+    """Sinter sampler running MagicsideSimulator with an arbitrary OpHandler and LeakageDecoder.
+
+    When ``_early_stop=True`` and the task carries a ``postselection_mask``, shots in which a
+    postselected detector fires are parked immediately and skipped by all later operations.
+    Kept shots are unaffected, while ``custom_counts['leakage_count']`` counts a parked shot's
+    leaks only up to the detector that parked it (rather than through the end of the circuit).
+    """
 
     def __init__(
         self,
@@ -69,6 +75,7 @@ class MagicsideSampler(SamplerBase):
         max_components: int | None = None,
         on_budget_exceeded: str | None = None,
         atol: float = DEFAULT_ATOL,
+        _early_stop: bool = False,
     ) -> None:
         if op_handler is not None and not isinstance(op_handler, OpHandler):
             raise TypeError(f"Expected OpHandler or None, got {type(op_handler).__name__}")
@@ -87,6 +94,7 @@ class MagicsideSampler(SamplerBase):
         if seed is not None:
             derived_seed(seed, 0)
         qb, mc, obe = resolve_budget(query_budget, max_components, on_budget_exceeded)
+        self._early_stop = bool(_early_stop)
         self._sim_kwargs: dict[str, Any] = {
             "batch_size": self.batch_size,
             "fault_mode": fm,
@@ -116,12 +124,17 @@ class MagicsideSampler(SamplerBase):
             seed=seed,
             postselection_mask=task.postselection_mask,
             postselected_observables_mask=task.postselected_observables_mask,
+            _early_stop=self._early_stop,
             **self._sim_kwargs,
         )
 
 
 class CompiledMagicsideSampler(CompiledSamplerBase):
-    """Task-compiled MagicsideSampler executing batches in MagicsideSimulator and decoding via Sinter."""
+    """Task-compiled MagicsideSampler executing batches in MagicsideSimulator and decoding via Sinter.
+
+    With ``_early_stop=True`` and a non-None ``postselection_mask``, ``leakage_count`` counts a
+    parked shot's leaks only up to its stopping detector.
+    """
 
     _track_leakage_count = True
 
@@ -138,12 +151,26 @@ class CompiledMagicsideSampler(CompiledSamplerBase):
         seed: int | None = None,
         postselection_mask: NDArray[np.uint8] | None = None,
         postselected_observables_mask: NDArray[np.uint8] | None = None,
+        _early_stop: bool = False,
         **sim_kwargs: Any,
     ) -> None:
         if (compiled_dem_decoder is None) == (compiled_decoder is None):
             raise TypeError("Pass exactly one of compiled_dem_decoder or compiled_decoder.")
         eff_compiled_decoder = compiled_dem_decoder if compiled_dem_decoder is not None else compiled_decoder
         assert eff_compiled_decoder is not None
+        if _early_stop and postselection_mask is not None and "_postselected_detectors" not in sim_kwargs:
+            n_det = int(circuit.num_detectors)
+            exp_bytes = (n_det + 7) // 8
+            if postselection_mask.dtype != np.uint8 or postselection_mask.shape != (exp_bytes,):
+                raise ValueError(
+                    f"Expected uint8 postselection_mask of shape {(exp_bytes,)}, "
+                    f"got dtype={postselection_mask.dtype}, shape={postselection_mask.shape}."
+                )
+            if n_det > 0:
+                sim_kwargs = dict(sim_kwargs)
+                sim_kwargs["_postselected_detectors"] = np.unpackbits(
+                    postselection_mask, bitorder="little"
+                )[:n_det].astype(np.bool_)
         sim = MagicsideSimulator(
             circuit=circuit,
             compiled_op_handler=compiled_op_handler,

@@ -29,7 +29,7 @@ _LUT_2Q_W: NDArray[np.uint8] = (
 )
 
 _NOOP_NAMES: frozenset[str] = frozenset({
-    "I", "II", "I_ERROR", "II_ERROR", "TICK", "BARRIER", "DETECTOR", "OBSERVABLE_INCLUDE",
+    "I", "II", "I_ERROR", "II_ERROR", "TICK", "BARRIER", "OBSERVABLE_INCLUDE",
 })
 _PAULI_NOISE_NAMES: frozenset[str] = frozenset({
     "X_ERROR", "Y_ERROR", "Z_ERROR",
@@ -587,8 +587,9 @@ def sample_noise_block(
     rng: np.random.Generator,
     batch_size: int,
     leak_state: NDArray[np.uint8] | None,
+    alive: NDArray[np.bool_] | None = None,
 ) -> tuple[NDArray[np.intp], NDArray[np.intp], NDArray[np.intp] | None]:
-    """Sample all sparse hits for `block`, dropping masked hits on leaked qubits.
+    """Sample all sparse hits for `block`, dropping masked hits on parked or leaked qubits.
 
     Returns `(hit_shots, hit_outs, last_corr_shots)`.
     """
@@ -658,6 +659,14 @@ def sample_noise_block(
         else:
             hit_shots = np.concatenate(shots_parts)
             hit_outs = np.concatenate(outs_parts)
+
+    if alive is not None:
+        a_keep = alive[hit_shots]
+        if not bool(a_keep.all()):
+            hit_shots = hit_shots[a_keep]
+            hit_outs = hit_outs[a_keep]
+            if hit_shots.size == 0:
+                return _EMPTY_INTP, _EMPTY_INTP, last_corr_shots
 
     mca = block.max_cond_arity
     if leak_state is not None and mca > 0:

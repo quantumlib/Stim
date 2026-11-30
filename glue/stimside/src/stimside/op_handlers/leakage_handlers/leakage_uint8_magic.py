@@ -157,10 +157,12 @@ class CompiledLeakageUint8Magic(CompiledLeakageUint8Coset):
             if qs is None:
                 qs = validate_magic_op(op, sss.num_qubits)
                 self.magic_ops[op] = qs
+            alive = getattr(sss, "_alive", None)
             if op.tag == "CCZ" and self.unconditional_condition_on_U:
                 # Like an untagged Clifford gate: a triple is skipped in the shots where any of
                 # its three qubits is leaked.
-                if np.any(self._state[qs, :] >= 2):
+                st_q = self._state[qs, :] if alive is None else self._state[qs][:, alive]
+                if (alive is None or bool(alive.any())) and np.any(st_q >= 2):
                     triples = [qs[i : i + 3] for i in range(0, len(qs), 3)]
                     acts = np.array(
                         [np.all(self._state[t, :] < 2, axis=0) for t in triples], np.bool_
@@ -169,9 +171,10 @@ class CompiledLeakageUint8Magic(CompiledLeakageUint8Coset):
                 else:
                     sss.emit_magic_op(op, qs)
                 return
-            if op.tag not in self._warned_leaked_magic_tags:
+            if op.tag not in self._warned_leaked_magic_tags and (alive is None or bool(alive.any())):
                 for grp in ([qs[i : i + 3] for i in range(0, len(qs), 3)] if op.tag == "CCZ" else [[q] for q in qs]):
-                    if np.any(self._state[grp, :] >= 2):
+                    g_st = self._state[grp, :] if alive is None else self._state[grp][:, alive]
+                    if np.any(g_st >= 2):
                         self._warned_leaked_magic_tags.add(op.tag)
                         warnings.warn(f"Magic gate I[{op.tag}] applied to leaked group {tuple(grp)}", UserWarning, stacklevel=2)
                         break
@@ -229,7 +232,10 @@ class CompiledLeakageUint8Magic(CompiledLeakageUint8Coset):
                     if len(idx_g) and pr > 0.0:
                         outcomes[idx_g, b] = self._tab_flips(tss, b, [t_qubits[k] for k in idx_g], pr)
         elif np.any(probs > 0.0):
-            pos = probs > 0.0
-            outcomes[pos] = tss.np_rng.random(int(np.count_nonzero(pos))) < probs[pos]
+            alive = getattr(tss, "_alive", None)
+            pos = (probs > 0.0) if alive is None else ((probs > 0.0) & alive[None, :])
+            n_pos = int(np.count_nonzero(pos))
+            if n_pos > 0:
+                outcomes[pos] = tss.np_rng.random(n_pos) < probs[pos]
         outcomes ^= np.array([bool(t.value) ^ t.is_inverted_result_target for t in raw_t], dtype=np.bool_)[:, None]
         tss.record_direct_measurements(outcomes)

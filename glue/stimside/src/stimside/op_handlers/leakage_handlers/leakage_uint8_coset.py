@@ -188,12 +188,19 @@ class CompiledLeakageUint8Coset(CompiledOpHandler[BatchedLeakageSimulator]):
         self, targets: Sequence[int] | NDArray[np.int_], css: BatchedLeakageSimulator
     ) -> None:
         self._ensure_batch_size(css.batch_size)
+        alive = getattr(css, "_alive", None)
+        if alive is not None and not bool(alive.any()):
+            return
         unique_targets = list(dict.fromkeys(int(t) for t in targets if int(t) >= 0))
         if not unique_targets:
             return
+        if alive is not None and not any(
+            bool(np.any((self._state[q, :] < 2) & alive)) for q in unique_targets
+        ):
+            return
         p1_mat, any_projected = css.peek_pauli_born_batch(unique_targets, pauli="Z"), False
         for idx, q in enumerate(unique_targets):
-            comp_mask = self._state[q, :] < 2
+            comp_mask = (self._state[q, :] < 2) if alive is None else ((self._state[q, :] < 2) & alive)
             if not np.any(comp_mask):
                 continue
             p1_row = css.peek_pauli_born_batch([q], pauli="Z")[0] if any_projected else p1_mat[idx]
@@ -373,7 +380,15 @@ class CompiledLeakageUint8Coset(CompiledOpHandler[BatchedLeakageSimulator]):
                 else sss.do_conditional_pauli_noise
             )
             qc = rec.q_check
-            if qc is None or len(qc) == 0 or not np.any(self._state[qc, :] >= 2):
+            alive = getattr(sss, "_alive", None)
+            if (
+                qc is None
+                or len(qc) == 0
+                or (alive is not None and not bool(alive.any()))
+                or not np.any(
+                    self._state[qc, :] >= 2 if alive is None else self._state[qc][:, alive] >= 2
+                )
+            ):
                 do_cond(op, None)
                 return
             if rec.arity == 1:
@@ -534,7 +549,10 @@ class CompiledLeakageUint8Coset(CompiledOpHandler[BatchedLeakageSimulator]):
         self, targets: NDArray[np.intp], css: BatchedLeakageSimulator, p_star: float
     ) -> NDArray[np.bool_]:
         self._ensure_batch_size(css.batch_size)
+        alive = getattr(css, "_alive", None)
         comp = self._state[targets, :] < 2
+        if alive is not None:
+            comp = comp & alive[None, :]
         attempt = np.zeros(comp.shape, dtype=np.bool_)
         n_comp = int(np.count_nonzero(comp))
         n_att = (
@@ -582,6 +600,9 @@ class CompiledLeakageUint8Coset(CompiledOpHandler[BatchedLeakageSimulator]):
         target_indices = [t.qubit_value if t.qubit_value is not None else t.value for t in raw_t]
         if _advance_step:
             tss._next_step_meta(op)
+        alive = getattr(tss, "_alive", None)
+        if alive is not None and not bool(alive.any()):
+            return
         if len(target_indices) > 1 and len(set(target_indices)) < len(target_indices):
             for t in raw_t:
                 self.leakage_transition_1(
@@ -615,6 +636,8 @@ class CompiledLeakageUint8Coset(CompiledOpHandler[BatchedLeakageSimulator]):
         if not batched:
             for input_state in params.args_by_input_state.keys():
                 for b in range(tss.batch_size):
+                    if alive is not None and not alive[b]:
+                        continue
                     in_mask_b = (
                         target_states[:, b] < 2 if input_state == "U"
                         else target_states[:, b] == input_state
@@ -639,6 +662,8 @@ class CompiledLeakageUint8Coset(CompiledOpHandler[BatchedLeakageSimulator]):
                 input_state_mask = (
                     target_states < 2 if input_state == "U" else target_states == input_state
                 )
+                if alive is not None:
+                    input_state_mask = input_state_mask & alive[None, :]
                 if attempt is not None and input_state in (0, 1):
                     input_state_mask &= attempt
                     transitions = tuple((o, p / p_star) for o, p in transitions)
@@ -665,6 +690,9 @@ class CompiledLeakageUint8Coset(CompiledOpHandler[BatchedLeakageSimulator]):
     ) -> None:
         if _advance_step:
             tss._next_step_meta(op)
+        alive = getattr(tss, "_alive", None)
+        if alive is not None and not bool(alive.any()):
+            return
         targets_list = [t.qubit_value for t in op.targets_copy()]
         if len(targets_list) > 2 and len(set(targets_list)) < len(targets_list):
             for grp in op.target_groups():
@@ -730,6 +758,8 @@ class CompiledLeakageUint8Coset(CompiledOpHandler[BatchedLeakageSimulator]):
                 )
                 target_state_mask = even_checks & odd_checks
                 for b in range(tss.batch_size):
+                    if alive is not None and not alive[b]:
+                        continue
                     t_mask_b = target_state_mask[:, b]
                     samples_b = int(np.count_nonzero(t_mask_b))
                     if samples_b == 0:
@@ -762,8 +792,11 @@ class CompiledLeakageUint8Coset(CompiledOpHandler[BatchedLeakageSimulator]):
                     if input_state[1] == "U"
                     else odd_target_states == input_state[1]
                 )
+                m_2q = even_checks & odd_checks
+                if alive is not None:
+                    m_2q = m_2q & alive[None, :]
                 for out_pair, p_sub, b_sub in sample_batched_group_transitions(
-                    transitions, total_p, tss.np_rng, even_checks & odd_checks
+                    transitions, total_p, tss.np_rng, m_2q
                 ):
                     if len(p_sub) == 0:
                         continue
@@ -870,7 +903,12 @@ class CompiledLeakageUint8Coset(CompiledOpHandler[BatchedLeakageSimulator]):
         p0, p1 = params.p0, params.p1
         p_super = 0.5 * p0 + 0.5 * p1
         basis: Literal["X", "Y", "Z"] = meas_basis(op.name)
-        leaked_mask = target_leakage_state > 1
+        alive = getattr(tss, "_alive", None)
+        leaked_mask = (
+            (target_leakage_state > 1)
+            if alive is None
+            else ((target_leakage_state > 1) & alive[None, :])
+        )
         has_leaked = bool(np.any(leaked_mask))
         sync = tss.sync_rngs()
 
@@ -1051,7 +1089,13 @@ class CompiledLeakageUint8Coset(CompiledOpHandler[BatchedLeakageSimulator]):
 
         if is_mpad:
             tss._next_step_meta(op)
-            outcomes = tss.np_rng.random((len(targets), tss.batch_size)) < prob_Read1
+            if alive is None:
+                outcomes = tss.np_rng.random((len(targets), tss.batch_size)) < prob_Read1
+            else:
+                outcomes = np.zeros((len(targets), tss.batch_size), dtype=np.bool_)
+                n_al = int(np.count_nonzero(alive))
+                if n_al > 0:
+                    outcomes[:, alive] = tss.np_rng.random((len(targets), n_al)) < prob_Read1[:, alive]
             inv_arr = np.asarray(inv_flags, dtype=np.bool_)[:, None]
             tss.record_direct_measurements(outcomes ^ inv_arr)
             return
@@ -1070,10 +1114,19 @@ class CompiledLeakageUint8Coset(CompiledOpHandler[BatchedLeakageSimulator]):
             | (in_comp & (pauli_states == 0) & ((p0 > 0.0) | (p1 < 1.0)))
             | leaked_mask
         )
+        if alive is not None:
+            need_resample &= alive[None, :]
         if np.any(need_resample):
-            sampled_outcomes = (
-                tss.np_rng.random((len(targets), tss.batch_size)) < prob_Read1
-            )
+            if alive is None:
+                sampled_outcomes = (
+                    tss.np_rng.random((len(targets), tss.batch_size)) < prob_Read1
+                )
+            else:
+                sampled_outcomes = np.zeros((len(targets), tss.batch_size), dtype=np.bool_)
+                n_rs = int(np.count_nonzero(need_resample))
+                sampled_outcomes[need_resample] = (
+                    tss.np_rng.random(n_rs) < prob_Read1[need_resample]
+                )
             for k_i in range(num_m):
                 mask_k = need_resample[k_i]
                 if not np.any(mask_k):

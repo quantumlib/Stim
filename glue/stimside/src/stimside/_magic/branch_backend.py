@@ -673,6 +673,7 @@ class BranchBatch:
         self.peak = np.ones(self.batch_size, dtype=np.int16)
         self.faults_realized: dict[str, int] = empty_faults_realized()
         self.trace: BranchDebugTrace | None = BranchDebugTrace(self.batch_size) if record_trace else None
+        self.alive: NDArray[np.bool_] | None = None
 
     def clone_for_copy(self) -> BranchBatch:
         """Deep-copy all per-batch state while sharing `self.store`."""
@@ -690,6 +691,7 @@ class BranchBatch:
         new.peak = self.peak.copy()
         new.faults_realized = dict(self.faults_realized)
         new.trace = None
+        new.alive = None if self.alive is None else self.alive.copy()
         return new
 
     # ------------------------------------------------------------------
@@ -742,7 +744,11 @@ class BranchBatch:
         skip_mask: NDArray[np.bool_] | None = None
         if mask is not None:
             m_bool = np.asarray(mask, dtype=np.bool_)
-            if not bool(np.all(m_bool)):
+            if self.alive is not None:
+                sm_c = (~m_bool) & self.alive
+                if bool(np.any(sm_c)):
+                    skip_mask = sm_c
+            elif not bool(np.all(m_bool)):
                 skip_mask = ~m_bool
 
         if skip_mask is not None:
@@ -779,7 +785,11 @@ class BranchBatch:
         skip_mask: NDArray[np.bool_] | None = None
         if mask is not None:
             m_bool = np.asarray(mask, dtype=np.bool_)
-            if not bool(np.all(m_bool)):
+            if self.alive is not None:
+                sm_c = (~m_bool) & self.alive
+                if bool(np.any(sm_c)):
+                    skip_mask = sm_c
+            elif not bool(np.all(m_bool)):
                 skip_mask = ~m_bool
 
         if skip_mask is not None:
@@ -815,6 +825,8 @@ class BranchBatch:
         mask: NDArray[np.bool_],
     ) -> None:
         m_bool = np.asarray(mask, dtype=np.bool_)
+        if self.alive is not None:
+            m_bool = m_bool & self.alive
         if not bool(np.any(m_bool)):
             return
         grp = tuple(int(q) for q in targets)
@@ -840,6 +852,8 @@ class BranchBatch:
 
     def apply_pauli_1q(self, q: int, pauli: Literal["X", "Y", "Z"], mask: NDArray[np.bool_], *, is_fault: bool = False) -> None:
         m_bool = np.asarray(mask, dtype=np.bool_)
+        if self.alive is not None:
+            m_bool = m_bool & self.alive
         n_act = int(np.count_nonzero(m_bool))
         if n_act == 0:
             return
@@ -866,6 +880,9 @@ class BranchBatch:
     def apply_pauli_masks_xz(self, xm: NDArray[np.bool_], zm: NDArray[np.bool_], *, is_fault: bool = True) -> None:
         xm_s = np.asarray(xm[: self.n_qubits], dtype=np.bool_)
         zm_s = np.asarray(zm[: self.n_qubits], dtype=np.bool_)
+        if self.alive is not None:
+            xm_s = xm_s & self.alive[None, :]
+            zm_s = zm_s & self.alive[None, :]
         if is_fault:
             n_f = int(np.count_nonzero(xm_s | zm_s))
             if n_f == 0:
@@ -992,6 +1009,9 @@ class BranchBatch:
         targets: Sequence[int],
         mask: NDArray[np.bool_] | None = None,
     ) -> None:
+        alive = self.alive
+        if alive is not None and not bool(alive.any()):
+            return
         if tag in ("T", "T_DAG"):
             exps = _T_EXPS if tag == "T" else _TDAG_EXPS
             m_arr = None if mask is None else np.asarray(mask, dtype=np.bool_)
@@ -1000,11 +1020,15 @@ class BranchBatch:
                 sel: NDArray[np.bool_] | None = None
                 if m_arr is not None:
                     row = m_arr if m_arr.ndim == 1 else m_arr[g_idx]
+                    if alive is not None:
+                        row = row & alive
                     n_act = int(np.count_nonzero(row))
                     if n_act == 0:
                         continue
                     if n_act < row.size:
                         sel = row
+                elif alive is not None:
+                    sel = alive
                 def _compile_t(qq: int = q) -> tuple[NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint8]]:
                     ax = compile_pauli_product(self.U, [(qq, "Z")])
                     return (
@@ -1028,13 +1052,23 @@ class BranchBatch:
             sel = None
             if m_arr is not None:
                 row = m_arr if m_arr.ndim == 1 else m_arr[g_idx]
-                n_act = int(np.count_nonzero(row))
-                n_skip = int(row.size - n_act)
-                self.faults_realized["skipped_cczs"] += n_skip
-                if n_act == 0:
-                    continue
-                if n_skip > 0:
-                    sel = row
+                if alive is not None:
+                    act = row & alive
+                    n_skip = int(np.count_nonzero((~row) & alive))
+                    self.faults_realized["skipped_cczs"] += n_skip
+                    if not bool(act.any()):
+                        continue
+                    sel = act
+                else:
+                    n_act = int(np.count_nonzero(row))
+                    n_skip = int(row.size - n_act)
+                    self.faults_realized["skipped_cczs"] += n_skip
+                    if n_act == 0:
+                        continue
+                    if n_skip > 0:
+                        sel = row
+            elif alive is not None:
+                sel = alive
             def _compile_ccz(qa: int = a, qb: int = b, qc: int = c) -> tuple[
                 NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint64], NDArray[np.uint8]
             ]:
@@ -1106,12 +1140,19 @@ class BranchBatch:
             )
             kx = kz = None
 
-        true_m = np.empty(self.batch_size, dtype=np.bool_)
-        p_chosen = np.empty(self.batch_size, dtype=np.float64) if self.trace is not None else None
+        true_m = np.zeros(self.batch_size, dtype=np.bool_)
+        if self.alive is not None and not bool(self.alive.any()):
+            if self.trace is not None:
+                self.trace.record_meas_or_reset(
+                    meas_index, is_reset, true_m, np.ones(self.batch_size, dtype=np.float64)
+                )
+            return true_m
+        p_chosen = np.ones(self.batch_size, dtype=np.float64) if self.trace is not None else None
         self.store.batch_step_meas(
             eid, bk.MBR_KIND_MEAS, mx, mz, mk, u,
             self.fx, self.fz, self.node, self.peak,
             log_mass=self.log_mass, update_log_mass=True,
+            sel_mask=self.alive,
             kick_x=kx, kick_z=kz,
             out_true_m=true_m, out_p_chosen=p_chosen,
         )
@@ -1126,9 +1167,18 @@ class BranchBatch:
         pauli: Literal["X", "Y", "Z"] = "Z",
     ) -> NDArray[np.float64]:
         t_list = [int(q) for q in targets]
-        out = np.empty((len(t_list), self.batch_size), dtype=np.float64)
+        out = np.zeros((len(t_list), self.batch_size), dtype=np.float64)
         if not t_list:
             return out
+        alive_idx: NDArray[np.intp] | None = None
+        if self.alive is not None and not bool(self.alive.all()):
+            alive_idx = np.flatnonzero(self.alive)
+            if alive_idx.size == 0:
+                return out
+            fx_a = np.ascontiguousarray(self.fx[alive_idx])
+            fz_a = np.ascontiguousarray(self.fz[alive_idx])
+            node_a = np.ascontiguousarray(self.node[alive_idx])
+            tmp = np.empty(alive_idx.size, dtype=np.float64)
         for row_i, q in enumerate(t_list):
             def _compile_peek(qq: int = q) -> tuple[NDArray[np.uint64], NDArray[np.uint64], int]:
                 obs = compile_pauli_product(self.U, [(qq, pauli)])
@@ -1136,7 +1186,11 @@ class BranchBatch:
             eid, (mx, mz, mk) = self.store.get_or_compile_event(
                 (self.frame_id, "PEEK", q, pauli), _compile_peek
             )
-            self.store.batch_step_peek(eid, mx, mz, mk, self.fx, self.fz, self.node, out[row_i])
+            if alive_idx is not None:
+                self.store.batch_step_peek(eid, mx, mz, mk, fx_a, fz_a, node_a, tmp)
+                out[row_i, alive_idx] = tmp
+            else:
+                self.store.batch_step_peek(eid, mx, mz, mk, self.fx, self.fz, self.node, out[row_i])
         return out
 
     def postselect_pauli_batch(
@@ -1147,6 +1201,8 @@ class BranchBatch:
         pauli: Literal["X", "Y", "Z"] = "Z",
     ) -> None:
         m_bool = np.asarray(flip_mask, dtype=np.bool_)
+        if self.alive is not None:
+            m_bool = m_bool & self.alive
         if not bool(np.any(m_bool)):
             return
         q_int = int(q)
@@ -1194,6 +1250,8 @@ class BranchBatch:
         z_arr = np.asarray(reset_zero_mask, dtype=np.bool_)
         o_arr = np.asarray(reset_one_mask, dtype=np.bool_)
         comb = z_arr | o_arr
+        if self.alive is not None:
+            comb = comb & self.alive[None, :]
         if not np.any(comb):
             return
         one_b = np.broadcast_to(o_arr, comb.shape)
