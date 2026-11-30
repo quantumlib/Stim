@@ -27,6 +27,11 @@ from stimside.util.reference_chp import ReferenceCHPTableau
 
 _DEFAULT_STORE_MAX_NODES: int = bk._BRANCH_STORE_MAX_NODES  # 300_000
 _BRANCH_STORE_MAX_NODES: int = _DEFAULT_STORE_MAX_NODES
+_DEFAULT_STORE_MAX_BYTES: int = bk._BRANCH_STORE_MAX_BYTES  # 512 MiB
+_BRANCH_STORE_MAX_BYTES: int = _DEFAULT_STORE_MAX_BYTES
+_FRAME_TRIE_ENTRY_BYTES: int = 256
+_EVENT_ENTRY_OVERHEAD_BYTES: int = 256
+_NODE_PEAK_ENTRY_BYTES: int = 64
 
 _CCZ_FLIP_MASKS: NDArray[np.uint32] = np.array([1, 2, 4, 3, 5, 6, 7], dtype=np.uint32)
 _T_FLIP_MASKS: NDArray[np.uint32] = np.array([1], dtype=np.uint32)
@@ -57,6 +62,27 @@ def effective_store_max_nodes(sim_cap: int | None = None) -> int:
     if int(bk._BRANCH_STORE_MAX_NODES) != _DEFAULT_STORE_MAX_NODES:
         return int(bk._BRANCH_STORE_MAX_NODES)
     return _DEFAULT_STORE_MAX_NODES if sim_cap is None else int(sim_cap)
+
+
+def effective_store_max_bytes(sim_cap: int | None = None) -> int:
+    """Resolve active store byte cap, honoring monkeypatches on simulator, backend, or native."""
+    if sim_cap is not None and int(sim_cap) != _DEFAULT_STORE_MAX_BYTES:
+        return int(sim_cap)
+    if int(_BRANCH_STORE_MAX_BYTES) != _DEFAULT_STORE_MAX_BYTES:
+        return int(_BRANCH_STORE_MAX_BYTES)
+    if int(bk._BRANCH_STORE_MAX_BYTES) != _DEFAULT_STORE_MAX_BYTES:
+        return int(bk._BRANCH_STORE_MAX_BYTES)
+    return _DEFAULT_STORE_MAX_BYTES if sim_cap is None else int(sim_cap)
+
+
+def _payload_nbytes(val: Any) -> int:
+    if val is None or isinstance(val, (int, float, bool, str)):
+        return 0
+    if isinstance(val, np.ndarray):
+        return int(val.nbytes) + 112
+    if isinstance(val, (tuple, list)):
+        return 64 + sum(_payload_nbytes(x) for x in val)
+    return 64
 
 
 def empty_retired_counters() -> dict[str, Any]:
@@ -135,6 +161,7 @@ class _SharedBranchStore:
         self.event_data: dict[int, Any] = {}
         self._next_event_id: int = 1
         self.node_peak_cache: dict[int, int] = {0: 1}
+        self._py_bytes: int = 0
         _FORK_STORES.add(self)
 
     def _reinit_after_fork(self) -> None:
@@ -212,6 +239,7 @@ class _SharedBranchStore:
                 self._next_event_id = 1
                 self.node_peak_cache.clear()
                 self.node_peak_cache[0] = 1
+                self._py_bytes = 0
             finally:
                 self._busy, self._busy_tid = prev_busy, prev_tid
 
@@ -224,6 +252,7 @@ class _SharedBranchStore:
                 nxt = self._next_frame_id
                 self._next_frame_id += 1
                 self.frame_trie[edge] = nxt
+                self._py_bytes += _FRAME_TRIE_ENTRY_BYTES
             return nxt
 
     def get_or_compile_event(self, event_key: Any, compile_fn: Callable[[], Any]) -> tuple[int, Any]:
@@ -237,6 +266,7 @@ class _SharedBranchStore:
             self._next_event_id += 1
             self.event_data[eid] = payload
             self.event_ids[event_key] = eid
+            self._py_bytes += _EVENT_ENTRY_OVERHEAD_BYTES + _payload_nbytes(payload)
             return eid, payload
 
     def node_peak_unlocked(self, nid: int) -> int:
@@ -253,6 +283,7 @@ class _SharedBranchStore:
                 self._busy, self._busy_tid = prev_busy, prev_tid
             pk = min(32767, max(nb, tpk))
             self.node_peak_cache[nid] = pk
+            self._py_bytes += _NODE_PEAK_ENTRY_BYTES
         return pk
 
     def step_rotations_unlocked(
@@ -357,14 +388,25 @@ class _SharedBranchStore:
         finally:
             self._busy, self._busy_tid = prev_busy, prev_tid
 
+    def bytes_estimate_unlocked(self) -> int:
+        self._check_not_poisoned()
+        prev_busy, prev_tid = self._busy, self._busy_tid
+        self._busy, self._busy_tid = True, threading.get_ident()
+        try:
+            return int(self.native.bytes_estimate) + self._py_bytes
+        finally:
+            self._busy, self._busy_tid = prev_busy, prev_tid
+
     def counters_unlocked(self) -> dict[str, Any]:
         self._check_not_poisoned()
         prev_busy, prev_tid = self._busy, self._busy_tid
         self._busy, self._busy_tid = True, threading.get_ident()
         try:
-            return self.native.counters()
+            snap = self.native.counters()
         finally:
             self._busy, self._busy_tid = prev_busy, prev_tid
+        snap["store_bytes_estimate"] = int(snap["store_bytes_estimate"]) + self._py_bytes
+        return snap
 
     def batch_step_rotations(
         self,

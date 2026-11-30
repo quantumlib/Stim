@@ -21,9 +21,11 @@ from numpy.typing import NDArray
 import stim  # type: ignore[import-untyped]
 
 from stimside._magic.branch_backend import (
-    BranchBatch, BranchDebugTrace, BranchStateSnapshot, _BRANCH_STORE_MAX_NODES as _BB_MAX_NODES,
+    BranchBatch, BranchDebugTrace, BranchStateSnapshot,
+    _BRANCH_STORE_MAX_BYTES as _BB_MAX_BYTES, _BRANCH_STORE_MAX_NODES as _BB_MAX_NODES,
     _SharedBranchStore, _StoreOwnerToken, accumulate_retired_counters, copy_retired_counters,
-    effective_store_max_nodes, empty_faults_realized, empty_retired_counters,
+    effective_store_max_bytes, effective_store_max_nodes, empty_faults_realized,
+    empty_retired_counters,
 )
 from stimside._magic.channels import (
     FEEDBACK_2Q_GATES, PAULI_2Q_ORDER, CompiledCliffordFactorList, CompiledOpenBlockRecord,
@@ -91,20 +93,23 @@ M2D_MODES: dict[str, Literal["auto", "magicside", "stim", "zero"]] = {
 _LIVE_STORE_ENGINE = True
 
 
-def _parse_branch_engine_env() -> bool:
-    raw = os.environ.get("STIMSIDE_MAGICSIDE_ENGINE", "terms").strip().lower()
-    if raw in ("", "terms"):
+_BRANCH_ENGINE_RAW: str = os.environ.get("STIMSIDE_MAGICSIDE_ENGINE", "terms")
+
+
+def _parse_branch_engine_env(raw: str) -> bool | None:
+    norm = raw.strip().lower()
+    if norm in ("", "terms"):
         return False
-    if raw == "branches":
+    if norm == "branches":
         return True
-    raise ValueError(
-        f"Invalid STIMSIDE_MAGICSIDE_ENGINE={raw!r}; expected 'terms' or 'branches'"
-    )
+    return None
 
 
 # Private switch (no public flag): stabilizer-branch engine ("terms" default, or "branches").
-_BRANCH_ENGINE: bool = _parse_branch_engine_env()
+# Invalid env values are stored as None and raise ValueError only when MagicsideSimulator chooses an engine.
+_BRANCH_ENGINE: bool | None = _parse_branch_engine_env(_BRANCH_ENGINE_RAW)
 _BRANCH_STORE_MAX_NODES: int = _BB_MAX_NODES
+_BRANCH_STORE_MAX_BYTES: int = _BB_MAX_BYTES
 _DEFAULT_BRANCH_MAX_COMPONENTS: int = 256
 _DEFAULT_PROBE_WORK_LIMIT: int = 1_500_000
 _PROBE_TARGET_SHOTS: int = 1000
@@ -684,6 +689,11 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             return False
         if self._engine_override is not None:
             return self._engine_override == "branches"
+        if _BRANCH_ENGINE is None:
+            raise ValueError(
+                f"Invalid STIMSIDE_MAGICSIDE_ENGINE={_BRANCH_ENGINE_RAW!r}; "
+                "expected 'terms' or 'branches'"
+            )
         return bool(_BRANCH_ENGINE)
 
     def _effective_branch_max_components(self) -> int:
@@ -702,6 +712,11 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             raise ValueError("fault_realizations is not supported in stabilizer-branch mode")
         if self.sync_tableside_rng:
             raise ValueError("sync_tableside_rng=True is not supported in stabilizer-branch mode")
+        if self.atol != DEFAULT_ATOL:
+            raise ValueError(
+                f"Non-default atol={self.atol!r} (default {DEFAULT_ATOL!r}) "
+                "is not supported in stabilizer-branch mode"
+            )
 
     def _enable_branch_trace(self, enabled: bool = True) -> None:
         """Enable or disable per-batch debug trace recording for T5 replay tests."""
@@ -809,6 +824,9 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         Reinitializes the live batch store and clears any failed-run state so ``run()``
         can start a fresh batch even after an earlier error.
         """
+        want_branch = self._want_branch_engine()
+        if want_branch:
+            self._check_branch_guards()
         self._measurement_columns.clear()
         self._cached_m2d: tuple[NDArray[np.bool_], NDArray[np.bool_]] | None = None
         self.qubit_coords: dict[int, list[float]] = {}
@@ -824,8 +842,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         self._circuit_time = 0
         self._current_op = None
         self._used_interactively = self._finished_running_circuit = self._started = False
-        if self._want_branch_engine():
-            self._check_branch_guards()
+        if want_branch:
             mc_cap = self._effective_branch_max_components()
             if self._branch_store is None:
                 self._branch_store_token = _StoreOwnerToken()
@@ -835,27 +852,43 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                 self._branch_shot_hist = {}
                 self._branch_faults_realized = empty_faults_realized()
             else:
-                cap = effective_store_max_nodes(_BRANCH_STORE_MAX_NODES)
+                node_cap = effective_store_max_nodes(_BRANCH_STORE_MAX_NODES)
+                byte_cap = effective_store_max_bytes(_BRANCH_STORE_MAX_BYTES)
                 old_store = self._branch_store
                 with old_store.lock:
-                    cap_tightened = (
-                        mc_cap > 0
-                        and (old_store.max_components == 0 or mc_cap < old_store.max_components)
-                    )
-                    if old_store.node_count_unlocked() > cap or cap_tightened:
-                        if old_store.owner_count() <= 1:
-                            old_store.clear_inplace()
-                        else:
-                            snap = old_store.counters_unlocked()
-                            assert self._branch_retired_counters is not None
-                            accumulate_retired_counters(
-                                self._branch_retired_counters, snap, extra_clears=1
+                    if old_store._fork_poisoned:
+                        self._branch_store_token = _StoreOwnerToken()
+                        self._branch_store = _SharedBranchStore(
+                            self._eff_nq, max_components=mc_cap
+                        )
+                        self._branch_store.register_owner(self._branch_store_token)
+                        if self._branch_retired_counters is not None:
+                            self._branch_retired_counters["store_clears"] = (
+                                int(self._branch_retired_counters["store_clears"]) + 1
                             )
-                            self._branch_store_token = _StoreOwnerToken()
-                            self._branch_store = _SharedBranchStore(
-                                self._eff_nq, max_components=mc_cap
-                            )
-                            self._branch_store.register_owner(self._branch_store_token)
+                    else:
+                        cap_tightened = (
+                            mc_cap > 0
+                            and (old_store.max_components == 0 or mc_cap < old_store.max_components)
+                        )
+                        if (
+                            old_store.node_count_unlocked() > node_cap
+                            or old_store.bytes_estimate_unlocked() > byte_cap
+                            or cap_tightened
+                        ):
+                            if old_store.owner_count() <= 1:
+                                old_store.clear_inplace()
+                            else:
+                                snap = old_store.counters_unlocked()
+                                assert self._branch_retired_counters is not None
+                                accumulate_retired_counters(
+                                    self._branch_retired_counters, snap, extra_clears=1
+                                )
+                                self._branch_store_token = _StoreOwnerToken()
+                                self._branch_store = _SharedBranchStore(
+                                    self._eff_nq, max_components=mc_cap
+                                )
+                                self._branch_store.register_owner(self._branch_store_token)
                 self._branch_store.set_max_components(mc_cap)
             self._branch_batch = BranchBatch(
                 self._eff_nq,

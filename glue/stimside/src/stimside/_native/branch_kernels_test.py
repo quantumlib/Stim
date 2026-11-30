@@ -1925,6 +1925,7 @@ fi.fi_count.restype = ctypes.c_long
 from stimside._native import branch_kernels as bk
 
 lib = bk.get_branch_kernels_lib()
+assert bk.branch_abi_ok() is True
 
 def arm_call(fn, k):
     fi.fi_arm(k)
@@ -2662,6 +2663,7 @@ def test_t15_multithreaded_independent_and_shared_store() -> None:
     gc.collect()
     assert bk.BranchState.live_states() == 0
     assert bk.BranchStore.live_stores() == 0
+
 
 
 _FORK_CHILD = r"""
@@ -3444,6 +3446,7 @@ def test_wp6_batch_walk_differential_spill_multiword_and_atomicity() -> None:
     assert bk.BranchStore.live_stores() == 0
 
 
+
 _WP6_FORK_BATCH_CHILD = r"""
 import os, signal, sys, threading
 sys.path.insert(0, sys.argv[1])
@@ -3614,6 +3617,7 @@ def test_wp6_shared_store_batch_step_threads_and_fork() -> None:
     assert bk.BranchStore.live_stores() == 0
 
 
+
 def test_batch_step_meas_uniforms_validation_and_atomicity() -> None:
     """F-02 regression: reject non-finite / out-of-[0, 1) uniforms on active shots atomically."""
     with bk.BranchStore(2) as st:
@@ -3732,6 +3736,7 @@ def test_batch_step_meas_uniforms_validation_and_atomicity() -> None:
     gc.collect()
     assert bk.BranchState.live_states() == 0
     assert bk.BranchStore.live_stores() == 0
+
 
 
 def test_cpp_batch_spill_boundaries_fk_heap_dedup_and_shot_idx() -> None:
@@ -3884,3 +3889,106 @@ def test_cpp_batch_spill_boundaries_fk_heap_dedup_and_shot_idx() -> None:
     gc.collect()
     assert bk.BranchState.live_states() == 0
     assert bk.BranchStore.live_stores() == 0
+
+
+def test_v10_wrapper_copy_pickle_and_batch_toctou_single_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """V10 (native layer): BranchStore/BranchState refuse copy & pickle; self-check gates store; single-read TOCTOU safety."""
+    import copy as _copy
+    import pickle as _pickle
+
+    # 1. BranchState and BranchStore refuse copy.copy, copy.deepcopy, and pickle.dumps.
+    with bk.BranchState.zero(2) as st_s, bk.BranchStore(2) as st_b:
+        for obj in (st_s, st_b):
+            with pytest.raises(TypeError):
+                _copy.copy(obj)
+            with pytest.raises(TypeError):
+                _copy.deepcopy(obj)
+            with pytest.raises(TypeError):
+                _pickle.dumps(obj)
+        # Explicit native BranchState.copy() still works cleanly.
+        with st_s.copy() as st_s2:
+            assert st_s2.canonical_key() == st_s.canonical_key()
+
+    # 2. Stubbed failing branch_abi_ok stops BranchStore construction with RuntimeError naming the switch.
+    monkeypatch.setattr(bk, "branch_abi_ok", lambda: False)
+    with pytest.raises(RuntimeError, match="STIMSIDE_MAGICSIDE_ENGINE"):
+        bk.BranchStore(1)
+    monkeypatch.setattr(bk, "branch_abi_ok", lambda: (_ for _ in ()).throw(RuntimeError("bad abi")))
+    with pytest.raises(RuntimeError, match="STIMSIDE_MAGICSIDE_ENGINE"):
+        bk.BranchStore(1)
+    monkeypatch.undo()
+
+    # 3. F3 TOCTOU stress: concurrent mutation of sel_mask/uniforms/desired_bits during GIL-released batch calls.
+    with bk.BranchStore(4) as st:
+        n1 = st.step_qturns(
+            0, 1, bk.MBR_KIND_SKIP, 0,
+            np.array([[1]], np.uint64), np.array([[1]], np.uint64), np.array([3], np.uint8),
+        )
+        n2 = st.step_rotations(
+            n1, 2, bk.MBR_KIND_T, 0,
+            np.array([[0]], np.uint64), np.array([[1]], np.uint64),
+            np.array([0], np.uint8), np.array([1], np.uint8),
+        )
+        bsz = 4096
+        sel = np.ones(bsz, dtype=np.bool_)
+        sel[1::2] = False
+        nodes = np.where((np.arange(bsz) & 1) == 0, n1, n2).astype(np.int64)
+        peaks = np.ones(bsz, dtype=np.int16)
+        fx = np.zeros((bsz, 1), dtype=np.uint64)
+        fz = np.zeros((bsz, 1), dtype=np.uint64)
+        u = np.full(bsz, 0.25, dtype=np.float64)
+        des = np.zeros(bsz, dtype=np.uint8)
+        lm = np.zeros(bsz, dtype=np.float64)
+        p1 = np.zeros(bsz, dtype=np.float64)
+        mx = np.array([1], np.uint64)
+        mz = np.array([0], np.uint64)
+        tx = np.array([[0]], np.uint64)
+        tz = np.array([[1]], np.uint64)
+        tk = np.array([0], np.uint8)
+        te = np.array([1], np.uint8)
+        tfm = np.array([1], np.uint32)
+
+        stop = threading.Event()
+
+        def _mutator() -> None:
+            while not stop.is_set():
+                sel[:] = ~sel
+                des[:] ^= 1
+                u[0] = 0.75 - u[0]
+
+        t = threading.Thread(target=_mutator)
+        t.start()
+        try:
+            for it in range(80):
+                nodes[:] = np.where((np.arange(bsz) & 1) == 0, n1, n2)
+                st.batch_step_rotations(
+                    100 + (it & 3), bk.MBR_KIND_T, tx, tz, tx, tz, tk, te, tfm,
+                    fx, fz, nodes, peaks, sel_mask=sel,
+                )
+                nodes[:] = np.where((np.arange(bsz) & 1) == 0, n1, n2)
+                st.batch_step_qturns(
+                    200 + (it & 3), bk.MBR_KIND_SKIP, tx, tz, tk,
+                    fx, fz, nodes, peaks, sel_mask=sel,
+                )
+                nodes[:] = np.where((np.arange(bsz) & 1) == 0, n1, n2)
+                st.batch_step_meas(
+                    300 + (it & 3), bk.MBR_KIND_MEAS, mx, mz, 0, u,
+                    fx, fz, nodes, peaks, log_mass=lm, sel_mask=sel,
+                )
+                nodes[:] = np.where((np.arange(bsz) & 1) == 0, n1, n2)
+                st.batch_step_peek(400 + (it & 3), mx, mz, 0, fx, fz, nodes, p1)
+                nodes[:] = np.where((np.arange(bsz) & 1) == 0, n1, n2)
+                st.batch_step_postselect(
+                    500 + (it & 3), mx, mz, 0, des, fx, fz, nodes, peaks, lm, sel_mask=sel,
+                )
+        finally:
+            stop.set()
+            t.join(timeout=15)
+            assert not t.is_alive()
+
+    gc.collect()
+    assert bk.BranchState.live_states() == 0
+    assert bk.BranchStore.live_stores() == 0
+

@@ -3510,6 +3510,88 @@ struct BatchDedupNode {
     }
 };
 
+// Per-shot local snapshot buffer: stack T[kStackCap] for B <= kStackCap, spilling to heap otherwise.
+template <typename T, size_t kStackCap = 4096U>
+struct BatchSnap {
+    T stack_buf[kStackCap];
+    std::vector<T> heap_buf;
+    T* ptr = stack_buf;
+
+    inline void init(size_t n) {
+        if (n > kStackCap) {
+            heap_buf.resize(n);
+            ptr = heap_buf.data();
+        }
+    }
+
+    inline T& operator[](size_t i) noexcept { return ptr[i]; }
+    inline const T& operator[](size_t i) const noexcept { return ptr[i]; }
+};
+
+// Single-read tail-bit validation and sign-bit extraction (`n_gens <= 30`).
+inline bool tail_clear_and_sign_bits(
+    const uint64_t* fx_s, const uint64_t* fz_s,
+    size_t n, size_t nw,
+    size_t n_gens, const uint64_t* gen_x, const uint64_t* gen_z,
+    uint32_t& out_sb
+) noexcept {
+    const uint64_t bad_tail = ~tail_mask(n);
+    if (nw == 1U) {
+        const uint64_t x0 = fx_s[0];
+        const uint64_t z0 = fz_s[0];
+        if (((x0 | z0) & bad_tail) != 0ULL) return false;
+        uint32_t sb = 0U;
+        for (size_t g = 0; g < n_gens; ++g) {
+            const uint64_t acc = (x0 & gen_z[g]) ^ (z0 & gen_x[g]);
+            sb |= static_cast<uint32_t>(popcount64(acc) & 1) << static_cast<uint32_t>(g);
+        }
+        out_sb = sb;
+        return true;
+    }
+    uint64_t acc[30];
+    for (size_t g = 0; g < n_gens; ++g) acc[g] = 0ULL;
+    for (size_t w = 0; w < nw; ++w) {
+        const uint64_t xw = fx_s[w];
+        const uint64_t zw = fz_s[w];
+        if (w + 1U == nw && (((xw | zw) & bad_tail) != 0ULL)) return false;
+        for (size_t g = 0; g < n_gens; ++g) {
+            acc[g] ^= (xw & gen_z[g * nw + w]) ^ (zw & gen_x[g * nw + w]);
+        }
+    }
+    uint32_t sb = 0U;
+    for (size_t g = 0; g < n_gens; ++g) {
+        sb |= static_cast<uint32_t>(popcount64(acc[g]) & 1) << static_cast<uint32_t>(g);
+    }
+    out_sb = sb;
+    return true;
+}
+
+// Single-read tail-bit validation and Pauli anticommutation parity.
+inline bool tail_clear_and_pauli_anti(
+    const uint64_t* fx_s, const uint64_t* fz_s,
+    size_t n, size_t nw,
+    const uint64_t* mx, const uint64_t* mz,
+    uint8_t& out_anti
+) noexcept {
+    const uint64_t bad_tail = ~tail_mask(n);
+    if (nw == 1U) {
+        const uint64_t x0 = fx_s[0];
+        const uint64_t z0 = fz_s[0];
+        if (((x0 | z0) & bad_tail) != 0ULL) return false;
+        out_anti = static_cast<uint8_t>(popcount64((x0 & mz[0]) ^ (z0 & mx[0])) & 1);
+        return true;
+    }
+    uint64_t acc = 0ULL;
+    for (size_t w = 0; w < nw; ++w) {
+        const uint64_t xw = fx_s[w];
+        const uint64_t zw = fz_s[w];
+        if (w + 1U == nw && (((xw | zw) & bad_tail) != 0ULL)) return false;
+        acc ^= (xw & mz[w]) ^ (zw & mx[w]);
+    }
+    out_anti = static_cast<uint8_t>(popcount64(acc) & 1);
+    return true;
+}
+
 // Per-shot local index buffer: stack uint16_t[4096] for B <= 4096 and <= 65535 keys,
 // transparently promoting to std::vector<uint32_t> if B > 4096 or idx > 65535.
 struct BatchShotIdx {
@@ -4737,15 +4819,32 @@ int32_t mbr_batch_step_rotations(
         }
 
         const size_t n_nodes_init = st->nodes.size();
+        mbr::BatchSnap<uint8_t> act_snap;
+        mbr::BatchSnap<int64_t> nid_snap;
+        mbr::BatchSnap<uint32_t> sb_snap;
+        if (sel_mask != nullptr) act_snap.init(batch_size);
+        nid_snap.init(batch_size);
+        sb_snap.init(batch_size);
+
         size_t first_active = batch_size;
         for (size_t s = 0; s < batch_size; ++s) {
-            if (sel_mask != nullptr && sel_mask[s] == 0U) continue;
-            if (nodes[s] < 0 || static_cast<size_t>(nodes[s]) >= n_nodes_init) {
+            if (sel_mask != nullptr) {
+                const uint8_t act = (sel_mask[s] != 0U) ? 1U : 0U;
+                act_snap[s] = act;
+                if (act == 0U) continue;
+            }
+            const int64_t nid = nodes[s];
+            if (nid < 0 || static_cast<size_t>(nid) >= n_nodes_init) {
                 return mbr::kErrInvalidArg;
             }
-            if (!mbr::tail_clear(&fx[s * nw], n, nw) || !mbr::tail_clear(&fz[s * nw], n, nw)) {
+            uint32_t sb = 0U;
+            if (!mbr::tail_clear_and_sign_bits(
+                &fx[s * nw], &fz[s * nw], n, nw, n_gens, gen_x, gen_z, sb
+            )) {
                 return mbr::kErrInvalidArg;
             }
+            nid_snap[s] = nid;
+            sb_snap[s] = sb;
             if (first_active == batch_size) first_active = s;
         }
         if (first_active == batch_size) return mbr::kOk;
@@ -4785,10 +4884,8 @@ int32_t mbr_batch_step_rotations(
         };
 
         // Pass 1: hot0 fast path + stack-resident dedup on divergence.
-        const int64_t nid0 = nodes[first_active];
-        const uint32_t sb0 = mbr::shot_sign_bits(
-            &fx[first_active * nw], &fz[first_active * nw], n_gens, gen_x, gen_z, nw
-        );
+        const int64_t nid0 = nid_snap[first_active];
+        const uint32_t sb0 = sb_snap[first_active];
         mbr::BatchChildPeak res0;
         const int32_t rc0 = resolve_pair(nid0, sb0, res0);
         if (rc0 != mbr::kOk) return rc0;
@@ -4798,18 +4895,16 @@ int32_t mbr_batch_step_rotations(
         mbr::BatchShotIdx shot_idx;
 
         for (size_t s = first_active + 1U; s < batch_size; ++s) {
-            if (sel_mask != nullptr && sel_mask[s] == 0U) continue;
-            const int64_t nid = nodes[s];
-            const uint32_t sb = mbr::shot_sign_bits(
-                &fx[s * nw], &fz[s * nw], n_gens, gen_x, gen_z, nw
-            );
+            if (sel_mask != nullptr && act_snap[s] == 0U) continue;
+            const int64_t nid = nid_snap[s];
+            const uint32_t sb = sb_snap[s];
             if (all_same) {
                 if (nid == nid0 && sb == sb0) continue;
                 all_same = false;
                 dedup.insert_new(nid0, sb0, res0);
                 shot_idx.init(batch_size);
                 for (size_t t = first_active; t < s; ++t) {
-                    if (sel_mask == nullptr || sel_mask[t] != 0U) {
+                    if (sel_mask == nullptr || act_snap[t] != 0U) {
                         shot_idx.set(t, 0U);
                     }
                 }
@@ -4824,7 +4919,7 @@ int32_t mbr_batch_step_rotations(
             shot_idx.set(s, static_cast<uint32_t>(loc));
         }
 
-        // Pass 2 (noexcept): commit caller arrays.
+        // Pass 2 (noexcept): commit caller arrays (driven strictly by local snapshot).
         if (all_same) {
             if (sel_mask == nullptr) {
                 for (size_t s = 0; s < batch_size; ++s) {
@@ -4833,7 +4928,7 @@ int32_t mbr_batch_step_rotations(
                 }
             } else {
                 for (size_t s = first_active; s < batch_size; ++s) {
-                    if (sel_mask[s] == 0U) continue;
+                    if (act_snap[s] == 0U) continue;
                     nodes[s] = res0.cid;
                     if (peaks[s] < res0.peak) peaks[s] = res0.peak;
                 }
@@ -4847,7 +4942,7 @@ int32_t mbr_batch_step_rotations(
                 }
             } else {
                 for (size_t s = first_active; s < batch_size; ++s) {
-                    if (sel_mask[s] == 0U) continue;
+                    if (act_snap[s] == 0U) continue;
                     const mbr::BatchChildPeak& rv = dedup.at(shot_idx.get(s));
                     nodes[s] = rv.cid;
                     if (peaks[s] < rv.peak) peaks[s] = rv.peak;
@@ -4886,6 +4981,7 @@ int32_t mbr_batch_step_qturns(
         if (n_qturns > 0U && (base_x == nullptr || base_z == nullptr || base_kappa == nullptr)) {
             return mbr::kErrInvalidArg;
         }
+        uint8_t bk_snap[30];
         for (size_t q = 0; q < n_qturns; ++q) {
             const uint64_t* qx = &base_x[q * nw];
             const uint64_t* qz = &base_z[q * nw];
@@ -4894,6 +4990,7 @@ int32_t mbr_batch_step_qturns(
                 return mbr::kErrInvalidArg;
             }
             if (!mbr::is_hermitian(qx, qz, qk, nw)) return mbr::kErrInvalidArg;
+            bk_snap[q] = qk;
         }
 
         if (batch_size == 0U) return mbr::kOk;
@@ -4902,15 +4999,32 @@ int32_t mbr_batch_step_qturns(
         }
 
         const size_t n_nodes_init = st->nodes.size();
+        mbr::BatchSnap<uint8_t> act_snap;
+        mbr::BatchSnap<int64_t> nid_snap;
+        mbr::BatchSnap<uint32_t> sb_snap;
+        if (sel_mask != nullptr) act_snap.init(batch_size);
+        nid_snap.init(batch_size);
+        sb_snap.init(batch_size);
+
         size_t first_active = batch_size;
         for (size_t s = 0; s < batch_size; ++s) {
-            if (sel_mask != nullptr && sel_mask[s] == 0U) continue;
-            if (nodes[s] < 0 || static_cast<size_t>(nodes[s]) >= n_nodes_init) {
+            if (sel_mask != nullptr) {
+                const uint8_t act = (sel_mask[s] != 0U) ? 1U : 0U;
+                act_snap[s] = act;
+                if (act == 0U) continue;
+            }
+            const int64_t nid = nodes[s];
+            if (nid < 0 || static_cast<size_t>(nid) >= n_nodes_init) {
                 return mbr::kErrInvalidArg;
             }
-            if (!mbr::tail_clear(&fx[s * nw], n, nw) || !mbr::tail_clear(&fz[s * nw], n, nw)) {
+            uint32_t sb = 0U;
+            if (!mbr::tail_clear_and_sign_bits(
+                &fx[s * nw], &fz[s * nw], n, nw, n_qturns, base_x, base_z, sb
+            )) {
                 return mbr::kErrInvalidArg;
             }
+            nid_snap[s] = nid;
+            sb_snap[s] = sb;
             if (first_active == batch_size) first_active = s;
         }
         if (first_active == batch_size) return mbr::kOk;
@@ -4929,7 +5043,7 @@ int32_t mbr_batch_step_qturns(
             uint8_t fk[32];
             for (size_t j = 0; j < n_qturns; ++j) {
                 const uint8_t flip = static_cast<uint8_t>(((sb >> j) & 1U) << 1U);
-                fk[j] = static_cast<uint8_t>((base_kappa[j] + flip) & 3U);
+                fk[j] = static_cast<uint8_t>((bk_snap[j] + flip) & 3U);
             }
             int64_t cid = 0;
             const int32_t rc = mbr::store_step_qturns_inner(
@@ -4941,10 +5055,8 @@ int32_t mbr_batch_step_qturns(
             return mbr::kOk;
         };
 
-        const int64_t nid0 = nodes[first_active];
-        const uint32_t sb0 = mbr::shot_sign_bits(
-            &fx[first_active * nw], &fz[first_active * nw], n_qturns, base_x, base_z, nw
-        );
+        const int64_t nid0 = nid_snap[first_active];
+        const uint32_t sb0 = sb_snap[first_active];
         mbr::BatchChildPeak res0;
         const int32_t rc0 = resolve_pair(nid0, sb0, res0);
         if (rc0 != mbr::kOk) return rc0;
@@ -4954,18 +5066,16 @@ int32_t mbr_batch_step_qturns(
         mbr::BatchShotIdx shot_idx;
 
         for (size_t s = first_active + 1U; s < batch_size; ++s) {
-            if (sel_mask != nullptr && sel_mask[s] == 0U) continue;
-            const int64_t nid = nodes[s];
-            const uint32_t sb = mbr::shot_sign_bits(
-                &fx[s * nw], &fz[s * nw], n_qturns, base_x, base_z, nw
-            );
+            if (sel_mask != nullptr && act_snap[s] == 0U) continue;
+            const int64_t nid = nid_snap[s];
+            const uint32_t sb = sb_snap[s];
             if (all_same) {
                 if (nid == nid0 && sb == sb0) continue;
                 all_same = false;
                 dedup.insert_new(nid0, sb0, res0);
                 shot_idx.init(batch_size);
                 for (size_t t = first_active; t < s; ++t) {
-                    if (sel_mask == nullptr || sel_mask[t] != 0U) {
+                    if (sel_mask == nullptr || act_snap[t] != 0U) {
                         shot_idx.set(t, 0U);
                     }
                 }
@@ -4988,7 +5098,7 @@ int32_t mbr_batch_step_qturns(
                 }
             } else {
                 for (size_t s = first_active; s < batch_size; ++s) {
-                    if (sel_mask[s] == 0U) continue;
+                    if (act_snap[s] == 0U) continue;
                     nodes[s] = res0.cid;
                     if (peaks[s] < res0.peak) peaks[s] = res0.peak;
                 }
@@ -5002,7 +5112,7 @@ int32_t mbr_batch_step_qturns(
                 }
             } else {
                 for (size_t s = first_active; s < batch_size; ++s) {
-                    if (sel_mask[s] == 0U) continue;
+                    if (act_snap[s] == 0U) continue;
                     const mbr::BatchChildPeak& rv = dedup.at(shot_idx.get(s));
                     nodes[s] = rv.cid;
                     if (peaks[s] < rv.peak) peaks[s] = rv.peak;
@@ -5058,25 +5168,43 @@ int32_t mbr_batch_step_meas(
         if (update_log_mass != 0U && log_mass == nullptr) return mbr::kErrInvalidArg;
 
         const size_t n_nodes_init = st->nodes.size();
+        // flags_snap[s]: bit 0 = active, bit 1 = pre-kick s_bit, bit 2 = want1.
+        mbr::BatchSnap<uint8_t> flags_snap;
+        mbr::BatchSnap<int64_t> nid_snap;
+        mbr::BatchSnap<double> u_snap;
+        flags_snap.init(batch_size);
+        nid_snap.init(batch_size);
+        u_snap.init(batch_size);
+
         size_t first_active = batch_size;
         for (size_t s = 0; s < batch_size; ++s) {
-            if (sel_mask != nullptr && sel_mask[s] == 0U) continue;
-            if (nodes[s] < 0 || static_cast<size_t>(nodes[s]) >= n_nodes_init) {
+            if (sel_mask != nullptr && sel_mask[s] == 0U) {
+                flags_snap[s] = 0U;
+                continue;
+            }
+            const int64_t nid = nodes[s];
+            if (nid < 0 || static_cast<size_t>(nid) >= n_nodes_init) {
                 return mbr::kErrInvalidArg;
             }
-            if (!mbr::tail_clear(&fx[s * nw], n, nw) || !mbr::tail_clear(&fz[s * nw], n, nw)) {
+            uint8_t s_bit = 0U;
+            if (!mbr::tail_clear_and_pauli_anti(&fx[s * nw], &fz[s * nw], n, nw, mx, mz, s_bit)) {
                 return mbr::kErrInvalidArg;
             }
             const double u_s = uniforms[s];
             if (!std::isfinite(u_s) || u_s < 0.0 || u_s >= 1.0) {
                 return mbr::kErrInvalidArg;
             }
+            const uint8_t w1 = (kick_x != nullptr && want_one_mask != nullptr && want_one_mask[s] != 0U)
+                ? 4U : 0U;
+            flags_snap[s] = static_cast<uint8_t>(1U | (s_bit << 1U) | w1);
+            nid_snap[s] = nid;
+            u_snap[s] = u_s;
             if (first_active == batch_size) first_active = s;
         }
         if (first_active == batch_size) return mbr::kOk;
 
         // Pass 1: deduplicate active nodes and resolve MeasEntries (strong atomicity).
-        const int64_t nid0 = nodes[first_active];
+        const int64_t nid0 = nid_snap[first_active];
         mbr::BatchMeasResolved res0;
         const int32_t rc0 = mbr::store_meas_resolved(*st, nid0, event_id, kind, mx, mz, mk, res0);
         if (rc0 != mbr::kOk) return rc0;
@@ -5086,15 +5214,15 @@ int32_t mbr_batch_step_meas(
         mbr::BatchShotIdx shot_idx;
 
         for (size_t s = first_active + 1U; s < batch_size; ++s) {
-            if (sel_mask != nullptr && sel_mask[s] == 0U) continue;
-            const int64_t nid = nodes[s];
+            if ((flags_snap[s] & 1U) == 0U) continue;
+            const int64_t nid = nid_snap[s];
             if (all_same) {
                 if (nid == nid0) continue;
                 all_same = false;
                 dedup.insert_new(nid0, res0);
                 shot_idx.init(batch_size);
                 for (size_t t = first_active; t < s; ++t) {
-                    if (sel_mask == nullptr || sel_mask[t] != 0U) {
+                    if ((flags_snap[t] & 1U) != 0U) {
                         shot_idx.set(t, 0U);
                     }
                 }
@@ -5114,15 +5242,16 @@ int32_t mbr_batch_step_meas(
         // Pass 2 (noexcept): apply measurements, kicks, node/peak/log_mass updates.
         const double neg_inf = -std::numeric_limits<double>::infinity();
         for (size_t s = first_active; s < batch_size; ++s) {
-            if (sel_mask != nullptr && sel_mask[s] == 0U) continue;
+            const uint8_t fl = flags_snap[s];
+            if ((fl & 1U) == 0U) continue;
             const mbr::BatchMeasResolved& r = all_same ? res0 : dedup.at(shot_idx.get(s));
             const bool inner_m = (r.child0 < 0)
                 ? true
-                : ((r.child1 < 0) ? false : (uniforms[s] >= r.p0));
+                : ((r.child1 < 0) ? false : (u_snap[s] >= r.p0));
             uint64_t* fx_s = &fx[s * nw];
             uint64_t* fz_s = &fz[s * nw];
-            // Pre-kick s_bit computed strictly BEFORE absorption or reset kicks.
-            const bool s_bit = (mbr::shot_pauli_anti(fx_s, fz_s, mx, mz, nw) != 0U);
+            // Pre-kick s_bit snapshotted strictly BEFORE absorption or reset kicks.
+            const bool s_bit = ((fl & 2U) != 0U);
             const bool true_m = (inner_m != s_bit);
 
             if (r.meas_type == mbr::kMeasAbsorbed && inner_m) {
@@ -5142,7 +5271,7 @@ int32_t mbr_batch_step_meas(
                 }
             }
             if (kick_x != nullptr) {
-                const bool want1 = (want_one_mask != nullptr) && (want_one_mask[s] != 0U);
+                const bool want1 = ((fl & 4U) != 0U);
                 if (true_m != want1) {
                     mbr::xor_frame_words(fx_s, fz_s, kick_x, kick_z, nw);
                 }
@@ -5182,16 +5311,24 @@ int32_t mbr_batch_step_peek(
         }
 
         const size_t n_nodes_init = st->nodes.size();
+        mbr::BatchSnap<int64_t> nid_snap;
+        mbr::BatchSnap<uint8_t> sbit_snap;
+        nid_snap.init(batch_size);
+        sbit_snap.init(batch_size);
         for (size_t s = 0; s < batch_size; ++s) {
-            if (nodes[s] < 0 || static_cast<size_t>(nodes[s]) >= n_nodes_init) {
+            const int64_t nid = nodes[s];
+            if (nid < 0 || static_cast<size_t>(nid) >= n_nodes_init) {
                 return mbr::kErrInvalidArg;
             }
-            if (!mbr::tail_clear(&fx[s * nw], n, nw) || !mbr::tail_clear(&fz[s * nw], n, nw)) {
+            uint8_t s_bit = 0U;
+            if (!mbr::tail_clear_and_pauli_anti(&fx[s * nw], &fz[s * nw], n, nw, mx, mz, s_bit)) {
                 return mbr::kErrInvalidArg;
             }
+            nid_snap[s] = nid;
+            sbit_snap[s] = s_bit;
         }
 
-        const int64_t nid0 = nodes[0];
+        const int64_t nid0 = nid_snap[0];
         double p0_0 = 0.0;
         const int32_t rc0 = mbr::store_meas_or_peek(
             *st, nid0, event_id, mbr::kKindPeek, true,
@@ -5204,7 +5341,7 @@ int32_t mbr_batch_step_peek(
         mbr::BatchShotIdx shot_idx;
 
         for (size_t s = 1U; s < batch_size; ++s) {
-            const int64_t nid = nodes[s];
+            const int64_t nid = nid_snap[s];
             if (all_same) {
                 if (nid == nid0) continue;
                 all_same = false;
@@ -5229,7 +5366,7 @@ int32_t mbr_batch_step_peek(
 
         for (size_t s = 0; s < batch_size; ++s) {
             const double p0 = all_same ? p0_0 : dedup.at(shot_idx.get(s));
-            const bool s_bit = (mbr::shot_pauli_anti(&fx[s * nw], &fz[s * nw], mx, mz, nw) != 0U);
+            const bool s_bit = (sbit_snap[s] != 0U);
             out_p1[s] = std::clamp(s_bit ? p0 : (1.0 - p0), 0.0, 1.0);
         }
         return mbr::kOk;
@@ -5273,15 +5410,29 @@ int32_t mbr_batch_step_postselect(
         }
 
         const size_t n_nodes_init = st->nodes.size();
+        // flags_snap[s]: bit 0 = active, bit 1 = inner_m (= (desired & 1) ^ s_bit).
+        mbr::BatchSnap<uint8_t> flags_snap;
+        mbr::BatchSnap<int64_t> nid_snap;
+        flags_snap.init(batch_size);
+        nid_snap.init(batch_size);
+
         size_t first_active = batch_size;
         for (size_t s = 0; s < batch_size; ++s) {
-            if (sel_mask != nullptr && sel_mask[s] == 0U) continue;
-            if (nodes[s] < 0 || static_cast<size_t>(nodes[s]) >= n_nodes_init) {
+            if (sel_mask != nullptr && sel_mask[s] == 0U) {
+                flags_snap[s] = 0U;
+                continue;
+            }
+            const int64_t nid = nodes[s];
+            if (nid < 0 || static_cast<size_t>(nid) >= n_nodes_init) {
                 return mbr::kErrInvalidArg;
             }
-            if (!mbr::tail_clear(&fx[s * nw], n, nw) || !mbr::tail_clear(&fz[s * nw], n, nw)) {
+            uint8_t s_bit = 0U;
+            if (!mbr::tail_clear_and_pauli_anti(&fx[s * nw], &fz[s * nw], n, nw, mx, mz, s_bit)) {
                 return mbr::kErrInvalidArg;
             }
+            const uint8_t inner_m = static_cast<uint8_t>((desired_bits[s] & 1U) ^ s_bit);
+            flags_snap[s] = static_cast<uint8_t>(1U | (inner_m << 1U));
+            nid_snap[s] = nid;
             if (first_active == batch_size) first_active = s;
         }
         if (first_active == batch_size) {
@@ -5290,7 +5441,7 @@ int32_t mbr_batch_step_postselect(
         }
 
         // Pass 1: resolve distinct active nodes.
-        const int64_t nid0 = nodes[first_active];
+        const int64_t nid0 = nid_snap[first_active];
         mbr::BatchMeasResolved res0;
         const int32_t rc0 = mbr::store_meas_resolved(
             *st, nid0, event_id, mbr::kKindPost, mx, mz, mk, res0
@@ -5302,15 +5453,15 @@ int32_t mbr_batch_step_postselect(
         mbr::BatchShotIdx shot_idx;
 
         for (size_t s = first_active + 1U; s < batch_size; ++s) {
-            if (sel_mask != nullptr && sel_mask[s] == 0U) continue;
-            const int64_t nid = nodes[s];
+            if ((flags_snap[s] & 1U) == 0U) continue;
+            const int64_t nid = nid_snap[s];
             if (all_same) {
                 if (nid == nid0) continue;
                 all_same = false;
                 dedup.insert_new(nid0, res0);
                 shot_idx.init(batch_size);
                 for (size_t t = first_active; t < s; ++t) {
-                    if (sel_mask == nullptr || sel_mask[t] != 0U) {
+                    if ((flags_snap[t] & 1U) != 0U) {
                         shot_idx.set(t, 0U);
                     }
                 }
@@ -5329,10 +5480,10 @@ int32_t mbr_batch_step_postselect(
 
         // Pass 1b (read-only validation): verify ALL active shots are possible before any mutation.
         for (size_t s = first_active; s < batch_size; ++s) {
-            if (sel_mask != nullptr && sel_mask[s] == 0U) continue;
+            const uint8_t fl = flags_snap[s];
+            if ((fl & 1U) == 0U) continue;
             const mbr::BatchMeasResolved& r = all_same ? res0 : dedup.at(shot_idx.get(s));
-            const bool s_bit = (mbr::shot_pauli_anti(&fx[s * nw], &fz[s * nw], mx, mz, nw) != 0U);
-            const bool inner_m = (((desired_bits[s] & 1U) != 0U) != s_bit);
+            const bool inner_m = ((fl & 2U) != 0U);
             const int64_t child = inner_m ? r.child1 : r.child0;
             const double p_ch = inner_m ? (1.0 - r.p0) : r.p0;
             if (child < 0 || p_ch <= mbr::kImpossibleProb) {
@@ -5344,12 +5495,12 @@ int32_t mbr_batch_step_postselect(
         // Pass 2 (noexcept): commit absorption kick, nodes, peaks, log_mass.
         *out_fail_shot = -1;
         for (size_t s = first_active; s < batch_size; ++s) {
-            if (sel_mask != nullptr && sel_mask[s] == 0U) continue;
+            const uint8_t fl = flags_snap[s];
+            if ((fl & 1U) == 0U) continue;
             const mbr::BatchMeasResolved& r = all_same ? res0 : dedup.at(shot_idx.get(s));
             uint64_t* fx_s = &fx[s * nw];
             uint64_t* fz_s = &fz[s * nw];
-            const bool s_bit = (mbr::shot_pauli_anti(fx_s, fz_s, mx, mz, nw) != 0U);
-            const bool inner_m = (((desired_bits[s] & 1U) != 0U) != s_bit);
+            const bool inner_m = ((fl & 2U) != 0U);
             if (r.meas_type == mbr::kMeasAbsorbed && inner_m) {
                 mbr::xor_frame_words(fx_s, fz_s, r.absorb_x, r.absorb_z, nw);
             }

@@ -829,14 +829,25 @@ def test_t10_determinism_warm_cold_small_cap_and_switches(monkeypatch: pytest.Mo
         assert proc.returncode == 0, f"env={env_val!r} stderr={proc.stderr}"
 
     env_bad = dict(base_env, STIMSIDE_MAGICSIDE_ENGINE="not_a_mode")
-    proc_bad = subprocess.run(
-        [sys.executable, "-B", "-c", "import stimside.simulator_magic"],
+    proc_bad_import = subprocess.run(
+        [sys.executable, "-B", "-c", "from stimside import FlipsideSimulator; import stimside.simulator_magic"],
         env=env_bad,
         capture_output=True,
         text=True,
     )
-    assert proc_bad.returncode != 0
-    assert "ValueError" in proc_bad.stderr
+    assert proc_bad_import.returncode == 0, f"import failed on bad env: {proc_bad_import.stderr}"
+    proc_bad_build = subprocess.run(
+        [
+            sys.executable, "-B", "-c",
+            "import stim; from stimside import MagicsideSimulator; MagicsideSimulator(stim.Circuit('H 0\\nM 0\\n'))",
+        ],
+        env=env_bad,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_bad_build.returncode != 0
+    assert "ValueError" in proc_bad_build.stderr
+    assert "STIMSIDE_MAGICSIDE_ENGINE" in proc_bad_build.stderr
 
 
 # ---------------------------------------------------------------------------
@@ -1845,3 +1856,117 @@ print(json.dumps({"shots": s.shots, "errors": s.errors, "discards": s.discards})
         se = math.sqrt(p * (1.0 - p) * (1.0 / rt["shots"] + 1.0 / rb["shots"]))
         z = (rb["errors"] / rb["shots"] - rt["errors"] / rt["shots"]) / se
         assert abs(z) < 3.5, f"sinter 2-worker mismatch: terms={rt} branches={rb} z={z:.3f}"
+
+
+def test_v10_ip3_guard_rails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """V10: mistyped env var, failing self-check, Python-table byte cap, clear() guard order, fork recovery, atol."""
+    src_dir = str(Path(__file__).resolve().parents[1])
+    base_env = {
+        **os.environ,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPATH": src_dir,
+        "OMP_NUM_THREADS": "1",
+    }
+
+    # 1. Mistyped STIMSIDE_MAGICSIDE_ENGINE=branch does not break non-Magicside imports,
+    #    explicit _engine="terms" still works, and default MagicsideSimulator raises ValueError.
+    env_typo = dict(base_env, STIMSIDE_MAGICSIDE_ENGINE="branch")
+    proc_flip = subprocess.run(
+        [
+            sys.executable, "-B", "-c",
+            "import stim; from stimside import FlipsideSimulator, MagicsideSimulator; "
+            "assert FlipsideSimulator is not None; "
+            "m = MagicsideSimulator(stim.Circuit('H 0\\nM 0\\n'), batch_size=2, seed=0, _engine='terms'); m.run()",
+        ],
+        env=env_typo,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_flip.returncode == 0, f"stderr={proc_flip.stderr}"
+    proc_magic = subprocess.run(
+        [
+            sys.executable, "-B", "-c",
+            "import stim; from stimside import MagicsideSimulator; "
+            "MagicsideSimulator(stim.Circuit('H 0\\nM 0\\n'))",
+        ],
+        env=env_typo,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_magic.returncode != 0
+    assert "ValueError" in proc_magic.stderr and "STIMSIDE_MAGICSIDE_ENGINE" in proc_magic.stderr
+
+    # 2. Stubbed failing branch_abi_ok stops MagicsideSimulator branch construction.
+    circ_small = stim.Circuit("R 0\nH 0\nI[T] 0\nH 0\nM 0\n")
+    monkeypatch.setattr(bk, "branch_abi_ok", lambda: False)
+    with pytest.raises(RuntimeError, match="STIMSIDE_MAGICSIDE_ENGINE"):
+        MagicsideSimulator(circ_small, batch_size=2, seed=1, _engine="branches")
+    monkeypatch.setattr(bk, "branch_abi_ok", lambda: (_ for _ in ()).throw(RuntimeError("corrupt")))
+    with pytest.raises(RuntimeError, match="STIMSIDE_MAGICSIDE_ENGINE"):
+        MagicsideSimulator(circ_small, batch_size=2, seed=1, _engine="branches")
+    monkeypatch.undo()
+
+    # 3. Byte cap counts Python tables (frame_trie + event data): REPEAT 100000 { H 0; S 0 }.
+    circ_rep = stim.Circuit("REPEAT 100000 {\n H 0\n S 0\n}\n")
+    sim_rep = MagicsideSimulator(circ_rep, batch_size=1, seed=1, _engine="branches", _probe=False)
+    sim_rep.run()
+    cnt_rep = sim_rep._branch_counters()
+    assert cnt_rep["store_nodes"] == 1
+    assert sim_rep._branch_store is not None
+    assert len(sim_rep._branch_store.frame_trie) == 200_000
+    assert cnt_rep["store_bytes_estimate"] >= 200_000 * 128
+    # Lowering byte cap triggers a clear on next clear().
+    monkeypatch.setattr(sm, "_BRANCH_STORE_MAX_BYTES", 1_000_000)
+    assert bb.effective_store_max_bytes(sm._BRANCH_STORE_MAX_BYTES) == 1_000_000
+    sim_rep.clear()
+    cnt_after = sim_rep._branch_counters()
+    assert cnt_after["store_clears"] == 1
+    assert len(sim_rep._branch_store.frame_trie) == 0
+    assert cnt_after["store_bytes_estimate"] < 1_000_000
+    monkeypatch.undo()
+
+    # 4. clear() checks guards BEFORE mutating prior state.
+    sim_sync = MagicsideSimulator(circ_small, batch_size=4, seed=7, sync_tableside_rng=True, _engine="terms")
+    sim_sync.run()
+    recs_before = sim_sync.get_final_measurement_records().copy()
+    assert sim_sync._finished_running_circuit is True
+    # Flip _engine_override to None and _BRANCH_ENGINE to True -> clear() must raise BEFORE wiping records!
+    sim_sync._engine_override = None
+    monkeypatch.setattr(sm, "_BRANCH_ENGINE", True)
+    with pytest.raises(ValueError, match="sync_tableside_rng"):
+        sim_sync.clear()
+    assert sim_sync._finished_running_circuit is True
+    assert len(sim_sync._measurement_columns) == recs_before.shape[1]
+    assert np.array_equal(sim_sync.get_final_measurement_records(), recs_before)
+    monkeypatch.undo()
+
+    # 5. Non-default atol rejected in branch mode at construction and in clear().
+    with pytest.raises(ValueError, match="atol"):
+        MagicsideSimulator(circ_small, batch_size=2, seed=1, atol=1e-6, _engine="branches")
+    sim_atol = MagicsideSimulator(circ_small, batch_size=2, seed=1, atol=1e-6)
+    sim_atol.run()
+    recs_atol = sim_atol.get_final_measurement_records().copy()
+    monkeypatch.setattr(sm, "_BRANCH_ENGINE", True)
+    with pytest.raises(ValueError, match="atol"):
+        sim_atol.clear()
+    assert np.array_equal(sim_atol.get_final_measurement_records(), recs_atol)
+    monkeypatch.undo()
+
+    # 6. Fork-poisoned store is replaced cleanly by clear() and subsequent run() matches a fresh simulator.
+    sim_fp = MagicsideSimulator(circ_small, batch_size=8, seed=19, _engine="branches", _probe=False)
+    sim_fp.run()
+    st_fp = sim_fp._branch_store
+    assert st_fp is not None
+    # Simulate fork while another thread held _busy.
+    st_fp._busy, st_fp._busy_tid = True, -1
+    st_fp._reinit_after_fork()
+    assert st_fp._fork_poisoned is True
+    sim_fp.clear()
+    assert sim_fp._branch_store is not st_fp
+    assert sim_fp._branch_store is not None and not sim_fp._branch_store._fork_poisoned
+    sim_fp.run()
+    sim_ref = MagicsideSimulator(circ_small, batch_size=8, seed=19, _engine="branches", _probe=False)
+    sim_ref.run()
+    sim_ref.clear()
+    sim_ref.run()
+    assert np.array_equal(sim_fp.get_final_measurement_records(), sim_ref.get_final_measurement_records())

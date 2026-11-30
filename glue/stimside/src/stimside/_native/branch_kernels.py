@@ -55,6 +55,7 @@ MBR_MEAS_ABSORBED = 1
 MBR_MEAS_FORKED = 2
 
 _BRANCH_STORE_MAX_NODES = 300_000
+_BRANCH_STORE_MAX_BYTES = 512 * 1024 * 1024
 _MAX_QUBITS = 0x7FFFFFFF
 _SIZE_MAX = (1 << (8 * ctypes.sizeof(ctypes.c_size_t))) - 1
 
@@ -574,6 +575,18 @@ class BranchState:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
+    def __getstate__(self) -> None:
+        raise TypeError("BranchState owns native state and cannot be pickled or copied; use BranchState.copy()")
+
+    def __copy__(self) -> BranchState:
+        raise TypeError("BranchState owns native state and cannot be pickled or copied; use BranchState.copy()")
+
+    def __deepcopy__(self, _memo: Any) -> BranchState:
+        raise TypeError("BranchState owns native state and cannot be pickled or copied; use BranchState.copy()")
+
+    def __reduce__(self) -> Any:
+        raise TypeError("BranchState owns native state and cannot be pickled or copied; use BranchState.copy()")
+
     def copy(self) -> BranchState:
         h = self._require_open()
         out = ctypes.c_void_p()
@@ -765,6 +778,19 @@ class BranchStore:
         if n < 1 or n > _MAX_QUBITS:
             raise ValueError(f"n_qubits must be in [1, {_MAX_QUBITS}], got {n}")
         mc = _as_size_t_scalar(max_components, "max_components")
+        try:
+            abi_ok = branch_abi_ok()
+        except Exception as exc:
+            raise RuntimeError(
+                "Stabilizer-branch native ABI self-check failed; set "
+                "STIMSIDE_MAGICSIDE_ENGINE=terms (or _engine='terms') to use the term engine "
+                f"({exc})"
+            ) from exc
+        if not abi_ok:
+            raise RuntimeError(
+                "Stabilizer-branch native ABI self-check failed; set "
+                "STIMSIDE_MAGICSIDE_ENGINE=terms (or _engine='terms') to use the term engine"
+            )
         lib = get_branch_kernels_lib()
         out = ctypes.c_void_p()
         _check_rc(lib.mbr_store_create(n, mc, ctypes.addressof(out)), "mbr_store_create")
@@ -813,6 +839,18 @@ class BranchStore:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
+    def __getstate__(self) -> None:
+        raise TypeError("BranchStore owns native state and cannot be pickled or copied")
+
+    def __copy__(self) -> BranchStore:
+        raise TypeError("BranchStore owns native state and cannot be pickled or copied")
+
+    def __deepcopy__(self, _memo: Any) -> BranchStore:
+        raise TypeError("BranchStore owns native state and cannot be pickled or copied")
+
+    def __reduce__(self) -> Any:
+        raise TypeError("BranchStore owns native state and cannot be pickled or copied")
+
     def clear(self) -> None:
         h = self._require_open()
         _check_rc(self._lib.mbr_store_clear(h), "mbr_store_clear")
@@ -844,6 +882,13 @@ class BranchStore:
         cnt = ctypes.c_size_t()
         _check_rc(self._lib.mbr_store_node_count(h, ctypes.addressof(cnt)), "mbr_store_node_count")
         return int(cnt.value)
+
+    @property
+    def bytes_estimate(self) -> int:
+        h = self._require_open()
+        raw = (ctypes.c_uint64 * 26)()
+        _check_rc(self._lib.mbr_store_counters(h, ctypes.addressof(raw)), "mbr_store_counters")
+        return int(raw[1])
 
     def node_info(self, node_id: int) -> tuple[int, int, int]:
         """Return `(n_branches, n_pend, transient_peak)` for `node_id`."""
