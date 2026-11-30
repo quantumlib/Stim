@@ -328,12 +328,19 @@ def unpack_leakage_measurement_targets(
     return is_mpad, raw, targets, inv_flags
 
 
-def op_reads_frozen_state(inst: stim.CircuitInstruction, parsed_ops: Any) -> bool:
+def op_reads_frozen_state(
+    inst: stim.CircuitInstruction,
+    parsed_ops: Any,
+    *,
+    unconditional_condition_on_U: bool = True,
+) -> bool:
     """True if ``inst`` may read or couple to a leaked qubit's stored state."""
     gd = stim.gate_data(inst.name)
     if gd.produces_measurements and inst.name != "MPAD" and not inst.name.startswith("HERALDED_"):
         return not isinstance(parsed_ops.get(inst), LeakageMeasurementParams)
-    if inst.tag == "CCZ" or inst.tag.startswith("CLIFFORD_FAULT"):
+    if inst.tag.startswith("CLIFFORD_FAULT"):
+        return True
+    if inst.tag == "CCZ" and not unconditional_condition_on_U:
         return True
     if inst.tag.startswith("CONDITIONED_ON") and not gd.is_single_qubit_gate:
         p = parsed_ops.get(inst)
@@ -357,7 +364,9 @@ def qualify_fast_1q(
                 n += item.repeat_count * _scan(item.body_copy()) if item.repeat_count > 0 else 0
             else:
                 n += 1
-                if blocker is None and op_reads_frozen_state(item, parsed_ops):
+                if blocker is None and op_reads_frozen_state(
+                    item, parsed_ops, unconditional_condition_on_U=uc
+                ):
                     blocker = item
         return n
 
@@ -390,7 +399,9 @@ def check_late_frozen_read_at(
     A simulator calls this from the validation pass of `interactive_do`, so that the call is
     rejected before any of its instructions has changed the simulator.
     """
-    if fast_1q and time >= compiled_len and op_reads_frozen_state(op, parsed_ops):
+    if fast_1q and time >= compiled_len and op_reads_frozen_state(
+        op, parsed_ops, unconditional_condition_on_U=True
+    ):
         raise ValueError(
             f"fast_leakage: instruction '{op}' past the compiled circuit "
             "may read or couple to a leaked qubit's stored state."

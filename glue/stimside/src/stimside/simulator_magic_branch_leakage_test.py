@@ -681,7 +681,7 @@ def _run_t8_dense_part_a() -> None:
 def _run_t8_dense_part_b() -> None:
     batch_size = 16
 
-    # (i) I[T]^4 and I[T_DAG]^4 on leaked qubit emit 4 UserWarnings each & flip MPP X0 == 1
+    # (i) I[T]^4 and I[T_DAG]^4 on leaked qubit emit 1 UserWarning per run each & flip MPP X0 == 1
     # under BOTH uc=True and uc=False.
     for tag in ("T", "T_DAG"):
         circ_t4 = stim.Circuit(
@@ -700,7 +700,7 @@ def _run_t8_dense_part_b() -> None:
                 warnings.simplefilter("always")
                 sim.run()
             u_warns = [str(w.message) for w in caught if issubclass(w.category, UserWarning)]
-            assert len(u_warns) == 4, (tag, uc, u_warns)
+            assert len(u_warns) == 1, (tag, uc, u_warns)
             assert all(f"I[{tag}]" in m for m in u_warns)
             assert np.all(sim.get_final_measurement_records()[:, 0])
 
@@ -1116,4 +1116,79 @@ def test_t8_golden_c08_and_corpus_invariants() -> None:
     live_c08 = golden_test._run_case(stim.Circuit(c08_text), "magic_branch", True)
     assert live_c08 == digests["c08_magic_with_leakage"]["magic_branch"]
 
+    _assert_no_native_leaks()
+
+
+def _ccz_fast_leakage_circuit() -> stim.Circuit:
+    return stim.Circuit(
+        """
+        R 0 1 2 3 4 5
+        H 0 1 2 3 4 5
+        I[T] 0 1 2
+        I_ERROR[LEAKAGE_TRANSITION_1: (0.04, U-->2)] 0 1 2 3 4 5
+        H 0 1 2 3 4 5
+        S 0 2 4
+        CX 0 3 1 4 2 5
+        I[CCZ] 0 1 2 3 4 5
+        H 0 1 2 3 4 5
+        I[T_DAG] 3 4 5
+        CX 0 1 2 3 4 5
+        H 0 1 2 3 4 5
+        M[LEAKAGE_PROJECTION_Z: (0.95, 2)] 0 1 2 3 4 5
+        """
+    )
+
+
+def test_v15_fast_leakage_ccz_shortcut_active_and_lockstep_identical() -> None:
+    """V15 (fast tier): fast_leakage keeps _fast_1q=True with CCZ, matches default statistically, and is lockstep-identical."""
+    circ = _ccz_fast_leakage_circuit()
+    with warnings.catch_warnings(record=True) as wlog:
+        warnings.simplefilter("always")
+        h_fast = LeakageUint8Magic(fast_leakage=True).compile_op_handler(circuit=circ, batch_size=64)
+    assert h_fast._fast_1q is True
+    assert not any("fast_leakage" in str(w.message) for w in wlog)
+
+    # Identical shots across branch and lockstep term engine with fast_leakage=True.
+    h_b = LeakageUint8Magic(fast_leakage=True).compile_op_handler(circuit=circ, batch_size=128)
+    h_t = LeakageUint8Magic(fast_leakage=True).compile_op_handler(circuit=circ, batch_size=128)
+    sb = MagicsideSimulator(circ, compiled_op_handler=h_b, batch_size=128, seed=404, _engine="branches", _probe=False)
+    st = MagicsideSimulator(circ, compiled_op_handler=h_t, batch_size=128, seed=404, _engine="terms", _lockstep=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        for k in range(3):
+            if k:
+                sb.clear()
+                st.clear()
+            sb.run()
+            st.run()
+            assert np.array_equal(sb.get_final_measurement_records(), st.get_final_measurement_records())
+
+    # Fast statistical check (16,384 shots) between default and fast_leakage handlers.
+    r_def, _, _ = _sample_magic(
+        circ, engine="branches", n_shots=16384, batch_size=2048, seed=41,
+        op_handler_factory=lambda: LeakageUint8Magic(fast_leakage=False),
+    )
+    r_fast, _, _ = _sample_magic(
+        circ, engine="branches", n_shots=16384, batch_size=2048, seed=43,
+        op_handler_factory=lambda: LeakageUint8Magic(fast_leakage=True),
+    )
+    assert _max_z(r_def, r_fast) < 4.0
+
+    del sb, st, h_b, h_t, h_fast
+    _assert_no_native_leaks()
+
+
+@pytest.mark.slow
+def test_v15_slow_fast_leakage_ccz_400k_agreement() -> None:
+    """V15 (slow tier): default and fast_leakage=True agree over 409,600 shots on a CCZ+loss circuit."""
+    circ = _ccz_fast_leakage_circuit()
+    r_def, _, _ = _sample_magic(
+        circ, engine="branches", n_shots=409600, batch_size=4096, seed=501,
+        op_handler_factory=lambda: LeakageUint8Magic(fast_leakage=False),
+    )
+    r_fast, _, _ = _sample_magic(
+        circ, engine="branches", n_shots=409600, batch_size=4096, seed=503,
+        op_handler_factory=lambda: LeakageUint8Magic(fast_leakage=True),
+    )
+    assert _max_z(r_def, r_fast) < 4.0
     _assert_no_native_leaks()

@@ -94,7 +94,9 @@ def test_t_on_leaked_targets_warns_and_acts_while_ccz_is_skipped() -> None:
         warnings.simplefilter("always")
         sim.run()
     u_warns = [str(w.message) for w in caught if issubclass(w.category, UserWarning)]
-    assert len(u_warns) == 8 and not any("CCZ" in m for m in u_warns)
+    # Warn once per run per magic tag (I[T] and I[T_DAG]), not at every instruction.
+    assert len(u_warns) == 2 and not any("CCZ" in m for m in u_warns)
+    assert any("I[T]" in m for m in u_warns) and any("I[T_DAG]" in m for m in u_warns)
     recs = sim.get_final_measurement_records()
     assert np.all(recs[:, :2])  # T^4 = T_DAG^4 = Z acted on the stored |+> of leaked qubits 0 and 4
     assert not np.any(recs[:, 2])  # the CCZ with leaked qubit 1 was skipped

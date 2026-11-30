@@ -143,6 +143,11 @@ class CompiledLeakageUint8Magic(CompiledLeakageUint8Coset):
 
     u_measurement_ops: set[stim.CircuitInstruction] = dataclasses.field(default_factory=set)
     magic_ops: dict[stim.CircuitInstruction, list[int]] = dataclasses.field(default_factory=dict)
+    _warned_leaked_magic_tags: set[str] = dataclasses.field(default_factory=set, init=False)
+
+    def clear(self) -> None:
+        super().clear()
+        self._warned_leaked_magic_tags.clear()
 
     def handle_op(self, op: stim.CircuitInstruction, sss: MagicsideSimulator) -> None:  # type: ignore[override]
         self._ensure_batch_size(sss.batch_size)
@@ -164,9 +169,12 @@ class CompiledLeakageUint8Magic(CompiledLeakageUint8Coset):
                 else:
                     sss.emit_magic_op(op, qs)
                 return
-            for grp in ([qs[i : i + 3] for i in range(0, len(qs), 3)] if op.tag == "CCZ" else [[q] for q in qs]):
-                if np.any(self._state[grp, :] >= 2):
-                    warnings.warn(f"Magic gate I[{op.tag}] applied to leaked group {tuple(grp)}", UserWarning, stacklevel=2)
+            if op.tag not in self._warned_leaked_magic_tags:
+                for grp in ([qs[i : i + 3] for i in range(0, len(qs), 3)] if op.tag == "CCZ" else [[q] for q in qs]):
+                    if np.any(self._state[grp, :] >= 2):
+                        self._warned_leaked_magic_tags.add(op.tag)
+                        warnings.warn(f"Magic gate I[{op.tag}] applied to leaked group {tuple(grp)}", UserWarning, stacklevel=2)
+                        break
             sss.emit_magic_op(op, qs)
             return
         if op.tag != "" and op not in self.ops_to_params and not op.tag.startswith("CLIFFORD_FAULT"):

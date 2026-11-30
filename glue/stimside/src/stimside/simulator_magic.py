@@ -540,6 +540,7 @@ def _clone_op_handler(
         ):
             clone.u_measurement_ops = set(handler.u_measurement_ops)
             clone.magic_ops = {k: list(v) for k, v in handler.magic_ops.items()}
+            clone._warned_leaked_magic_tags = set(handler._warned_leaked_magic_tags)
         return clone
     if (getattr(type(handler), "__copy__", None) is not None
             and getattr(type(handler), "__deepcopy__", None) is None):

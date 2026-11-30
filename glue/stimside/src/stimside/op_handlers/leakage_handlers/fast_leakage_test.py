@@ -237,9 +237,19 @@ def test_qualifying_test_warnings_witnesses_and_uc_false() -> None:
             rec = np.asarray(sim.get_final_measurement_records(), dtype=np.int64).reshape(8, -1)
             assert sorted(set(rec[:, 0].tolist())) == expected
 
+    # I[CCZ] is skipped whole on leaked qubits when unconditional_condition_on_U=True,
+    # so fast_leakage keeps single-qubit acceleration enabled without warning;
+    # op_reads_frozen_state still returns True for CCZ when unconditional_condition_on_U=False.
+    from stimside.op_handlers.leakage_handlers.transition_effects import op_reads_frozen_state
+
     ccz = _c("R 0 1 2", _L0, "X 0", "I[CCZ] 0 1 2", f"{_MP} 1")
     w_ccz = _compile_warnings(LeakageUint8Magic(fast_leakage=True), ccz)
-    assert any("CCZ" in str(x.message) for x in w_ccz)
+    assert w_ccz == []
+    h_ccz = LeakageUint8Magic(fast_leakage=True).compile_op_handler(circuit=ccz, batch_size=4)
+    assert h_ccz._fast_1q is True
+    ccz_op = stim.CircuitInstruction("I", [0, 1, 2], [], tag="CCZ")
+    assert op_reads_frozen_state(ccz_op, {}, unconditional_condition_on_U=True) is False
+    assert op_reads_frozen_state(ccz_op, {}, unconditional_condition_on_U=False) is True
     cf = _c("R 0 1", _L0, "X 0", "I[CLIFFORD_FAULT: (1.0, CX)] 0 1", f"{_MP} 1")
     with warnings.catch_warnings(record=True) as w_cf:
         warnings.simplefilter("always")
@@ -283,8 +293,10 @@ def test_late_instruction_raises_and_coset_atomic() -> None:
 
     msim = _make_sim(MagicsideSimulator, LeakageUint8Magic(fast_leakage=True), base, 4, 3)
     msim.interactive_do(base)
-    with pytest.raises(ValueError, match="fast_leakage"):
-        msim.interactive_do(stim.Circuit("I[CCZ] 0 1 2"))
+    with pytest.raises(ValueError, match="fast[-_]leakage"):
+        msim.interactive_do(stim.Circuit("I[CLIFFORD_FAULT: (1.0, CX)] 0 1"))
+    # Under unconditional_condition_on_U=True, late I[CCZ] skips leaked triples and is safe.
+    msim.interactive_do(stim.Circuit("I[CCZ] 0 1 2"))
     msim.interactive_do(stim.Circuit("I[T] 1"))
     msim.finish_interactive_run()
 
