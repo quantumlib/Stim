@@ -26,6 +26,7 @@ const btnRotate45Counter = /** @type{!HTMLButtonElement} */ document.getElementB
 const btnExport = /** @type {!HTMLButtonElement} */ document.getElementById('btnExport');
 const btnImport = /** @type {!HTMLButtonElement} */ document.getElementById('btnImport');
 const btnClear = /** @type {!HTMLButtonElement} */ document.getElementById('clear');
+const btnRemoveDetectors = /** @type {!HTMLButtonElement} */ document.getElementById('btnRemoveDetectors');
 const txtStimCircuit = /** @type {!HTMLTextAreaElement} */ document.getElementById('txtStimCircuit');
 const btnTimelineFocus = /** @type{!HTMLButtonElement} */ document.getElementById('btnTimelineFocus');
 const btnClearTimelineFocus = /** @type{!HTMLButtonElement} */ document.getElementById('btnClearTimelineFocus');
@@ -75,6 +76,10 @@ btnImportExport.addEventListener('click', _ev => {
 
 btnClear.addEventListener('click', _ev => {
     editorState.clearCircuit();
+});
+
+btnRemoveDetectors.addEventListener('click', _ev => {
+    editorState.removeDetectors();
 });
 
 btnUndo.addEventListener('click', _ev => {
