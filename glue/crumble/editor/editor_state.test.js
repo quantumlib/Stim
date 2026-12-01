@@ -161,6 +161,44 @@ test("editor_state.writeGateToFocus", () => {
     `));
 });
 
+test("editor_state.removeDetectors", () => {
+    let state = new EditorState(undefined);
+    state.commit(Circuit.fromStimCircuit(`
+        QUBIT_COORDS(0, 0) 0
+        QUBIT_COORDS(1, 0) 1
+        R 0 1
+        #!pragma MARKZ(2) 1
+        TICK
+        M 0
+        DETECTOR(1, 2, 3) rec[-1]
+        TICK
+        M 1
+        DETECTOR(4, 5, 6) rec[-1] rec[-2]
+        OBSERVABLE_INCLUDE(0) rec[-1]
+        #!pragma MARKZ(2) 1
+    `));
+    let before = state.copyOfCurCircuit();
+    let after = Circuit.fromStimCircuit(`
+        QUBIT_COORDS(0, 0) 0
+        QUBIT_COORDS(1, 0) 1
+        R 0 1
+        #!pragma MARKZ(2) 1
+        TICK
+        M 0
+        TICK
+        M 1
+        OBSERVABLE_INCLUDE(0) rec[-1]
+        #!pragma MARKZ(2) 1
+    `);
+
+    state.removeDetectors();
+    assertThat(state.copyOfCurCircuit()).isEqualTo(after);
+    state.undo();
+    assertThat(state.copyOfCurCircuit()).isEqualTo(before);
+    state.redo();
+    assertThat(state.copyOfCurCircuit()).isEqualTo(after);
+});
+
 test('editor_state.writeMarkerToDetector', () => {
     let state = new EditorState(undefined);
     state.commit(Circuit.fromStimCircuit(`

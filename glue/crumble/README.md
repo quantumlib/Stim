@@ -86,6 +86,9 @@ clipboard, pasting over the contents of the textbox, and hitting the
 "↓ Import from Stim Circuit ↓" button below the textbox.
 The import/export text box can be hidden by clicking the "Show Import/Export"
 button (now labelled "Hide Import/Export") again.
+- **Removing detectors**: Click the "Remove Detectors" button to delete every
+`DETECTOR` declaration while preserving the rest of the circuit. This action
+can be undone and redone using the normal editor controls.
 
 <a name="keyboard-commands"></a>
 ## Keyboard Controls

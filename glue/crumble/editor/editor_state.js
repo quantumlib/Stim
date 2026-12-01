@@ -231,6 +231,14 @@ class EditorState {
         this.commit(c);
     }
 
+    removeDetectors() {
+        let c = this.copyOfCurCircuit();
+        for (let layer of c.layers) {
+            layer.markers = layer.markers.filter(e => e.gate.name !== 'DETECTOR');
+        }
+        this.commit(c);
+    }
+
     /**
      * @param {!boolean} parityLock
      * @returns {!Array<![!int, !int]>}
