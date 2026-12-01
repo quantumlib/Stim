@@ -1057,7 +1057,7 @@ def test_section7_counters_branch_state_multiword_and_no_leaks() -> None:
     assert set(cnt.keys()) == expected_keys
     assert set(cnt["transitions_new"].keys()) == set(bk.MBR_KIND_NAMES)
     assert set(cnt["transitions_hit"].keys()) == set(bk.MBR_KIND_NAMES)
-    assert set(cnt["faults_realized"].keys()) == {"pauli_faults", "skipped_gates", "skipped_cczs"}
+    assert set(cnt["faults_realized"].keys()) == {"pauli_faults", "skipped_gates", "skipped_cczs", "shots_with_fault"}
     assert cnt["store_nodes"] >= 1
     assert cnt["store_bytes_estimate"] > 0
     assert sum(cnt["branches_hist"].values()) == 2 * 32

@@ -130,26 +130,11 @@ def _detector_summary(dets, n_det):
 def _format_entry_rate(rec, *, with_unit=True):
     if rec["status"] == "ok":
         sps = rec["metrics"]["steady_shots_per_s"]
-        return f"{sps:7.1f} shots/s" if with_unit else f"{sps:7.1f}"
+        suffix = " [terms]" if rec["metrics"].get("probe_tripped") else ""
+        return f"{sps:7.1f} shots/s{suffix}" if with_unit else f"{sps:7.1f}{suffix}"
     err_name = rec.get("error", "Error").split(":", 1)[0]
     tag = "FAILED" if rec["status"] == "failed" else "UNSUPPORTED"
     return f"{tag} ({err_name})"
-
-
-def best_throughput(make_sim, runs, reps):
-    """Shots/s of `clear(); run(); get_detector_flips()`: best of `reps` after one warm-up run."""
-    sim = make_sim()
-    sim.run()
-    sim.get_detector_flips()
-    best = float("inf")
-    for _ in range(reps):
-        t0 = time.perf_counter()
-        for _ in range(runs):
-            sim.clear()
-            sim.run()
-            sim.get_detector_flips()
-        best = min(best, time.perf_counter() - t0)
-    return BATCH * runs / best
 
 
 def _measure_entry(
@@ -166,6 +151,7 @@ def _measure_entry(
     machine_base,
     git_sha,
     is_branch=False,
+    has_loss=False,
 ):
     load_before = [round(x, 3) for x in os.getloadavg()]
     t_entry0 = time.perf_counter()
@@ -220,10 +206,18 @@ def _measure_entry(
         shots_per_s = float(total_shots / seconds_total) if seconds_total > 0.0 else None
         steady_shots_per_s = float(BATCH * runs / best) if best > 0.0 else None
 
+    is_magic = engine_name.startswith("magicside_")
     store_states = None
+    store_bytes = None
+    store_clears = None
     peak_branches = None
     faults_by_type = None
+    shots_with_fault = None
     branch_counters = None
+    engine_used = "terms" if engine_name == "magicside_terms" else None
+    probe_tripped = None
+    switched_batches = None
+    parked_shots = 0 if engine_name == "magicside_terms" else None
     if is_branch and sim is not None:
         cnt = _normalize_counters(sim._branch_counters())
         pk_arr = sim._branch_peak_per_shot()
@@ -231,7 +225,14 @@ def _measure_entry(
         arr_peak = int(pk_arr.max()) if pk_arr.size else 0
         peak_branches = max([0, arr_peak, *hist_peaks])
         store_states = int(cnt["store_nodes"])
+        store_bytes = int(cnt["store_bytes_estimate"])
+        store_clears = int(cnt["store_clears"])
+        engine_used = str(cnt["engine_used"])
+        probe_tripped = bool(cnt["probe"]["tripped"]) if isinstance(cnt["probe"], dict) else False
+        switched_batches = int(cnt["switched_batches"])
+        parked_shots = int(cnt["parked_shots"])
         fr = cnt["faults_realized"]
+        shots_with_fault = int(fr["shots_with_fault"])
         faults_by_type = {
             "P": int(fr["pauli_faults"]),
             "L": None,
@@ -239,6 +240,18 @@ def _measure_entry(
             "S3": int(fr["skipped_cczs"]),
         }
         branch_counters = cnt
+
+    opts = dict(engine_options)
+    if is_magic:
+        opts.setdefault("engine_requested", "branches" if is_branch else "terms")
+        opts.setdefault("early_stop", False)
+        opts["fast_leakage"] = bool(opts.get("fast_leakage", False)) if has_loss else None
+        opts.setdefault("max_components", BRANCH_MAX_COMPONENTS if is_branch else None)
+    else:
+        opts.setdefault("engine_requested", None)
+        opts.setdefault("early_stop", None)
+        opts.setdefault("fast_leakage", None)
+        opts.setdefault("max_components", None)
 
     machine = {
         "env_file": machine_base["env_file"],
@@ -253,13 +266,13 @@ def _measure_entry(
         "stim": machine_base["stim"],
     }
     rec = {
-        "schema": "stimside-paper-results/1",
+        "schema": "stimside-paper-results/2",
         "figure": "bench_magic_suite",
         "engine": {
             "name": engine_name,
             "version": f"stimside@{git_sha}",
             "package_version": stimside.__version__,
-            "options": dict(engine_options),
+            "options": opts,
         },
         "workload": {
             "id": workload_id,
@@ -288,9 +301,16 @@ def _measure_entry(
             "accepted": accepted,
             "first_det": first_det,
             "metrics_shots": int(metrics_shots),
+            "engine_used": engine_used,
+            "probe_tripped": probe_tripped,
+            "switched_batches": switched_batches,
+            "parked_shots": parked_shots,
             "store_states": store_states,
+            "store_bytes": store_bytes,
+            "store_clears": store_clears,
             "peak_branches": peak_branches,
             "faults_by_type": faults_by_type,
+            "shots_with_fault": shots_with_fault,
             "branch_counters": branch_counters,
         },
         "status": status,
@@ -356,6 +376,7 @@ def leaky_sc(reps, records=None, machine_base=None, git_sha=None):
             machine_base=machine_base,
             git_sha=git_sha,
             is_branch=False,
+            has_loss=True,
         )
         r_branch = _measure_entry(
             leaky_factory(
@@ -382,6 +403,7 @@ def leaky_sc(reps, records=None, machine_base=None, git_sha=None):
             machine_base=machine_base,
             git_sha=git_sha,
             is_branch=True,
+            has_loss=True,
         )
         if records is not None:
             records.extend((r_coset, r_magic, r_branch))
@@ -528,7 +550,7 @@ def main(argv=None):
         dest="jsonl",
         type=Path,
         default=None,
-        help="Optional path to write stimside-paper-results/1 JSON-lines output.",
+        help="Optional path to write stimside-paper-results/2 JSON-lines output.",
     )
     args = ap.parse_args(argv)
     if args.reps < 1:

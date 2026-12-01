@@ -524,8 +524,12 @@ class CompiledLeakageUint8Coset(CompiledOpHandler[BatchedLeakageSimulator]):
                     "DEPOLARIZE1", self._targets_per_shot(effects.depolarize), [0.75]
                 )
             else:
-                tss.apply_pauli("X", effects.depolarize, 0.5)
-                tss.apply_pauli("Z", effects.depolarize, 0.5)
+                depol_fn = getattr(tss, "_apply_depolarize_half_mask", None)
+                if depol_fn is not None:
+                    depol_fn(effects.depolarize)
+                else:
+                    tss.apply_pauli("X", effects.depolarize, 0.5)
+                    tss.apply_pauli("Z", effects.depolarize, 0.5)
         for pauli, arr in (
             ("X", effects.pauli_x),
             ("Y", effects.pauli_y),

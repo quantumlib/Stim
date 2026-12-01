@@ -47,7 +47,7 @@ _CUMULATIVE_SCALAR_KEYS: tuple[str, ...] = (
     "store_clears", "resolve_calls", "splits", "subcache_hits",
     "subcache_misses", "meas_definite", "meas_absorbed", "meas_forked",
 )
-_FAULT_KEYS: tuple[str, ...] = ("pauli_faults", "skipped_gates", "skipped_cczs")
+_FAULT_KEYS: tuple[str, ...] = ("pauli_faults", "skipped_gates", "skipped_cczs", "shots_with_fault")
 
 
 def _bool_contig(arr: NDArray[np.bool_] | None) -> tuple[NDArray[np.bool_] | None, int]:
@@ -414,6 +414,7 @@ class BranchBatch:
             int(self.node.ctypes.data), int(self.log_mass.ctypes.data), int(self.peak.ctypes.data)
         )
         self.faults_realized = empty_faults_realized()
+        self.shot_has_fault = np.zeros(self.batch_size, dtype=np.bool_)
         self.trace = BranchDebugTrace(self.batch_size) if record_trace else None
         self.alive: NDArray[np.bool_] | None = None
 
@@ -428,7 +429,7 @@ class BranchBatch:
         new._node_ptr, new._lm_ptr, new._peak_ptr = (
             int(new.node.ctypes.data), int(new.log_mass.ctypes.data), int(new.peak.ctypes.data)
         )
-        new.faults_realized, new.trace = dict(self.faults_realized), None
+        new.faults_realized, new.shot_has_fault, new.trace = dict(self.faults_realized), self.shot_has_fault.copy(), None
         new.alive = None if self.alive is None else self.alive.copy()
         return new
 
@@ -511,12 +512,17 @@ class BranchBatch:
         if alive is not None:
             act = row & alive
             if skip_key is not None:
-                self.faults_realized[skip_key] += int(np.count_nonzero((~row) & alive))
+                skip_m = (~row) & alive
+                n_skip = int(np.count_nonzero(skip_m))
+                if n_skip:
+                    self.faults_realized[skip_key] += n_skip
+                    self.shot_has_fault |= skip_m
             return (True, act) if bool(act.any()) else (False, None)
         n_act = int(np.count_nonzero(row))
         n_skip = int(row.size - n_act)
-        if skip_key is not None:
+        if skip_key is not None and n_skip:
             self.faults_realized[skip_key] += n_skip
+            self.shot_has_fault |= ~row
         if n_act == 0:
             return False, None
         return True, (row if n_skip > 0 else None)
@@ -561,6 +567,7 @@ class BranchBatch:
         skip_mask = self._skip_mask_for(mask)
         if skip_mask is not None:
             self.faults_realized["skipped_gates"] += int(np.count_nonzero(skip_mask))
+            self.shot_has_fault |= skip_mask
             eid, (p0_x, p0_z, _bx, _bz, _bk, n_qt, bx_p, bz_p, bk_p) = self.store.get_or_compile_event(
                 (pre_fid, "SKIP", canon, grp), lambda: self._compile_qturn_event(canon, grp, inverse=True)
             )
@@ -598,6 +605,7 @@ class BranchBatch:
         skip_mask = self._skip_mask_for(mask)
         if skip_mask is not None:
             self.faults_realized["skipped_gates"] += int(np.count_nonzero(skip_mask))
+            self.shot_has_fault |= skip_mask
             eid, payload = self.store.get_or_compile_event(
                 (pre_fid, "SKIP_SPP", terms_t, neg_b, dag_b), lambda: self._compile_1ax(terms_t, neg_b ^ dag_b)
             )
@@ -612,6 +620,7 @@ class BranchBatch:
             m_bool = m_bool & self.alive
         if not bool(m_bool.any()):
             return
+        self.shot_has_fault |= m_bool
         grp = tuple(int(q) for q in targets)
         eid, (p0_x, p0_z, _bx, _bz, _bk, n_qt, bx_p, bz_p, bk_p) = self.store.get_or_compile_event(
             (self.frame_id, "CFAULT", gate_name, grp), lambda: self._compile_qturn_event(gate_name, grp, inverse=False)
@@ -644,6 +653,8 @@ class BranchBatch:
             if n_f == 0:
                 return
             self.faults_realized["pauli_faults"] += n_f
+            assert comb is not None
+            self.shot_has_fault |= np.any(comb, axis=0)
         for mask_mat, use_x in ((xm_s, True), (zm_s, False)):
             if mask_mat is None:
                 continue
@@ -673,6 +684,8 @@ class BranchBatch:
             assert shots is not None
             if shots.size == 0:
                 return
+            if fault_count:
+                self.shot_has_fault[shots] = True
             if px.ndim == 1:
                 self.fx[shots] ^= px
                 self.fz[shots] ^= pz
@@ -684,10 +697,14 @@ class BranchBatch:
         zs = shots if z_shots is None else z_shots
         if isinstance(x_qubits, int) or isinstance(z_qubits, int):
             if isinstance(x_qubits, int) and xs is not None and xs.size:
+                if fault_count:
+                    self.shot_has_fault[xs] = True
                 x2x_q, x2z_q, _, _ = self._u_row(x_qubits)
                 self.fx[xs] ^= x2x_q
                 self.fz[xs] ^= x2z_q
             if isinstance(z_qubits, int) and zs is not None and zs.size:
+                if fault_count:
+                    self.shot_has_fault[zs] = True
                 _, _, z2x_q, z2z_q = self._u_row(z_qubits)
                 self.fx[zs] ^= z2x_q
                 self.fz[zs] ^= z2z_q
@@ -699,9 +716,13 @@ class BranchBatch:
         self._sync_U()
         U = self.U
         if has_x:
+            if fault_count:
+                self.shot_has_fault[xs] = True
             np.bitwise_xor.at(self.fx, xs, U.x2x[x_qubits])
             np.bitwise_xor.at(self.fz, xs, U.x2z[x_qubits])
         if has_z:
+            if fault_count:
+                self.shot_has_fault[zs] = True
             np.bitwise_xor.at(self.fx, zs, U.z2x[z_qubits])
             np.bitwise_xor.at(self.fz, zs, U.z2z[z_qubits])
 

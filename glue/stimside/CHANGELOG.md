@@ -32,13 +32,21 @@ All notable user-visible changes to `stimside` are documented in this file.
 - **Opt-in stabilizer-branch engine (Method C) for `MagicsideSimulator`:** Added a private-switch
   stabilizer-branch engine (`STIMSIDE_MAGICSIDE_ENGINE="branches"`, `_BRANCH_ENGINE`, or
   keyword-only `_engine="branches"`; default remains `"terms"` with all 38 `stimside.__all__`
-  exports and pre-existing golden digests unchanged), implemented in C++17
-  (`_native/branch_kernels.hpp` in `libmagic_kernels.so`, `-ffp-contract=off`) with multi-branch
-  GF(2) measurement absorption, a C++ batch walk, and a bounded trie store
-  (`_BRANCH_STORE_MAX_NODES = 300_000`). Added the `magic_branch` golden mode, private diagnostic
-  counters (`_branch_counters()`, `_branch_peak_per_shot()`),
-  `benchmarks/compare_magic_engines.py`, `branch` mode and `--jsonl` (`stimside-paper-results/1`)
-  in `benchmarks/bench_magic_suite.py`, and pinned-core P1–P4 results in `benchmarks/README.md`.
+  exports and default-engine golden digests outside `magic_branch` unchanged, aside from
+  `c08_magic_with_leakage/magic_sync` for the `I[CCZ]` skip rule), implemented in C++17
+  (`_native/branch_kernels.hpp` in `libmagic_kernels.so`, 23 production exports, ABI `mbr_abi_v2`,
+  `-ffp-contract=off`; 24 test-only exports and vendored test oracle under `test_data/`, excluded
+  from wheels). Includes bounded split search, rank-based Clifford detection, default
+  `max_components=256` and probe work limit `1_500_000`, pre-sampling probe and mid-sampling
+  lockstep switch (`_lockstep=True`, `_probe`, `MagicsideEngineWarning`), `fast_leakage=True`
+  acceleration on `I[CCZ]` circuits (in both engines) with warn-once leaked-`I[T]` warnings,
+  sparse noise sampling, opt-in early stop (`_postselected_detectors`, `_early_stop`,
+  `_get_parked_mask()`), lazy Clifford frame & cached event dispatch, shared measurement Pauli
+  keys and content-based state merging, node and byte store caps (`300_000` nodes / `512 MiB`),
+  18-key `_branch_counters()` (fixing handler Y units and adding `shots_with_fault`),
+  `stimside-paper-results/2` JSONL in `benchmarks/bench_magic_suite.py`,
+  `benchmarks/bench_branch_p1_p3.py`, `benchmarks/check_identical_shots.py`, and updated
+  pinned-core P1–P3 and batch-sweep tables in `benchmarks/README.md`.
 - **`TablesideSimulator` and circuit IR:**
   - Untagged `SPP`, `SPP_DAG`, `E`, and `ELSE_CORRELATED_ERROR` instructions whose targets are all
     inverted single Paulis (such as `SPP !X0 !X1`) are now handled identically to their

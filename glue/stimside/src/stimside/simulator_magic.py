@@ -1659,6 +1659,9 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             assert self._branch_shot_hist is not None and self._branch_faults_realized is not None
             for v, c in zip(vals.tolist(), cnts.tolist()):
                 self._branch_shot_hist[int(v)] = self._branch_shot_hist.get(int(v), 0) + int(c)
+            self._branch_batch.faults_realized["shots_with_fault"] = int(
+                np.count_nonzero(self._branch_batch.shot_has_fault)
+            )
             for fk, fv in self._branch_batch.faults_realized.items():
                 self._branch_faults_realized[fk] = self._branch_faults_realized.get(fk, 0) + int(fv)
             if self._branch_batch.trace is not None:
@@ -2287,6 +2290,22 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             eff = np.zeros(sel.shape, dtype=np.bool_)
             eff[sel] = self.np_rng.random(cnt) < p
         self._apply_pauli_mask(pauli, eff)
+
+    def _apply_depolarize_half_mask(self, mask: NDArray[np.bool_]) -> None:
+        """Apply independent 50% X and 50% Z depolarization (same draws as two `apply_pauli` calls), counting Y once."""
+        if self._branch_batch is None:
+            self.apply_pauli("X", mask, 0.5)
+            self.apply_pauli("Z", mask, 0.5)
+            return
+        eff = mask if self._alive is None else (mask & self._alive[None, :])
+        cnt = int(np.count_nonzero(eff))
+        if cnt == 0:
+            return
+        xm = np.zeros(eff.shape, dtype=np.bool_)
+        xm[eff] = self.np_rng.random(cnt) < 0.5
+        zm = np.zeros(eff.shape, dtype=np.bool_)
+        zm[eff] = self.np_rng.random(cnt) < 0.5
+        self._branch_batch.apply_pauli_masks_xz(xm, zm, is_fault=True)
 
     def _apply_factor_list(self, s: int, fac: CompiledCliffordFactorList, *, inverse: bool = False) -> None:
         self._live_exps[s] = apply_clifford_factors(

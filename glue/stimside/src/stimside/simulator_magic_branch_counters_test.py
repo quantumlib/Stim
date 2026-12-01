@@ -47,8 +47,8 @@ EXPECTED_18_KEYS: frozenset[str] = frozenset(
 EXPECTED_8_KINDS: frozenset[str] = frozenset(
     {"T", "CCZ", "SKIP", "CFAULT", "MEAS", "PEEK", "POST", "URESET"}
 )
-EXPECTED_3_FAULTS: frozenset[str] = frozenset(
-    {"pauli_faults", "skipped_gates", "skipped_cczs"}
+EXPECTED_4_FAULTS: frozenset[str] = frozenset(
+    {"pauli_faults", "skipped_gates", "skipped_cczs", "shots_with_fault"}
 )
 
 
@@ -88,7 +88,7 @@ def _assert_section7_structure(cnt: dict[str, Any]) -> None:
 
     fr = cnt["faults_realized"]
     assert isinstance(fr, dict)
-    assert set(fr.keys()) == EXPECTED_3_FAULTS
+    assert set(fr.keys()) == EXPECTED_4_FAULTS
     for k, v in fr.items():
         _assert_exact_int(v, f"faults_realized[{k}]")
 
@@ -184,7 +184,9 @@ def test_section7_pre_run_terms_guards_copy_isolation_and_zero_qubit() -> None:
     _assert_section7_structure(cz)
     assert cz["store_nodes"] == 1
     assert cz["branches_hist"] == {1: batch_size}
-    assert cz["faults_realized"] == {"pauli_faults": 0, "skipped_gates": 0, "skipped_cczs": 0}
+    assert cz["faults_realized"] == {
+        "pauli_faults": 0, "skipped_gates": 0, "skipped_cczs": 0, "shots_with_fault": 0,
+    }
     pkz = sim_zero._branch_peak_per_shot()
     assert pkz.dtype == np.int16 and pkz.shape == (batch_size,) and np.all(pkz == 1)
 
@@ -202,7 +204,9 @@ def test_section7_pre_run_terms_guards_copy_isolation_and_zero_qubit() -> None:
     cf = sim_cap._branch_counters()
     _assert_section7_structure(cf)
     assert cf["branches_hist"] == {}
-    assert cf["faults_realized"] == {"pauli_faults": 0, "skipped_gates": 0, "skipped_cczs": 0}
+    assert cf["faults_realized"] == {
+        "pauli_faults": 0, "skipped_gates": 0, "skipped_cczs": 0, "shots_with_fault": 0,
+    }
     sim_cap.max_components = 4
     sim_cap.clear()
     assert np.all(sim_cap._branch_peak_per_shot() == 1)
@@ -484,16 +488,18 @@ def test_section7_faults_realized_all_noise_types_sparse_vs_traced() -> None:
     assert cs["faults_realized"] == ct["faults_realized"]
     assert cs["faults_realized"]["pauli_faults"] > 0
 
-    # Exact PAULI_CHANNEL_2 1-body (IX -> 1 per shot) vs 2-body (XX -> 2 per shot) accounting.
+    # Exact PAULI_CHANNEL_2 1-body (IX -> 1 per shot) vs 2-body (XX -> 2 per shot) accounting & shots_with_fault.
     c_ix = stim.Circuit("PAULI_CHANNEL_2(1,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0) 0 1\nM 0 1\n")
     sim_ix = MagicsideSimulator(c_ix, batch_size=batch_size, seed=8402, _engine="branches")
     sim_ix.run()
     assert sim_ix._branch_counters()["faults_realized"]["pauli_faults"] == batch_size
+    assert sim_ix._branch_counters()["faults_realized"]["shots_with_fault"] == batch_size
 
     c_xx = stim.Circuit("PAULI_CHANNEL_2(0,0,0, 0,1,0,0, 0,0,0,0, 0,0,0,0) 0 1\nM 0 1\n")
     sim_xx = MagicsideSimulator(c_xx, batch_size=batch_size, seed=8403, _engine="branches")
     sim_xx.run()
     assert sim_xx._branch_counters()["faults_realized"]["pauli_faults"] == 2 * batch_size
+    assert sim_xx._branch_counters()["faults_realized"]["shots_with_fault"] == batch_size
 
     # Classical feedback-only circuit: zero faults realized.
     sim_fb = MagicsideSimulator(
@@ -507,9 +513,10 @@ def test_section7_faults_realized_all_noise_types_sparse_vs_traced() -> None:
         "pauli_faults": 0,
         "skipped_gates": 0,
         "skipped_cczs": 0,
+        "shots_with_fault": 0,
     }
 
-    # CLIFFORD_FAULT-only circuit: pauli_faults == 0 (CFAULT transitions still counted).
+    # CLIFFORD_FAULT-only circuit: pauli_faults == 0, shots_with_fault > 0 (CFAULT transitions still counted).
     sim_cf = MagicsideSimulator(
         stim.Circuit("H 0\nI[CLIFFORD_FAULT: (0.5, S)] 0\nH 0\nM 0\n"),
         batch_size=batch_size,
@@ -518,8 +525,37 @@ def test_section7_faults_realized_all_noise_types_sparse_vs_traced() -> None:
     )
     sim_cf.run()
     ccf = sim_cf._branch_counters()
-    assert ccf["faults_realized"] == {"pauli_faults": 0, "skipped_gates": 0, "skipped_cczs": 0}
+    assert ccf["faults_realized"]["pauli_faults"] == 0
+    assert ccf["faults_realized"]["skipped_gates"] == 0
+    assert ccf["faults_realized"]["skipped_cczs"] == 0
+    assert 0 < ccf["faults_realized"]["shots_with_fault"] <= batch_size
     assert ccf["transitions_new"]["CFAULT"] > 0
+
+    # IP10: Handler depolarization (2-->U) counts a Y (both X and Z firing on same qubit/shot) ONCE,
+    # so on 1 qubit with 100% U-->2 then 2-->U depolarization, every shot gets I/X/Y/Z (prob 1/4 each),
+    # giving pauli_faults == shots_with_fault == ~0.75 * B (NOT ~1.0 * B from double-counting Y!).
+    bsz_dep = 2048
+    c_dep = stim.Circuit(
+        "R 0\n"
+        "I_ERROR[LEAKAGE_TRANSITION_1: (1.0, U-->2)] 0\n"
+        "I_ERROR[LEAKAGE_TRANSITION_1: (1.0, 2-->U)] 0\n"
+        "M 0\n"
+    )
+    sim_dep = MagicsideSimulator(
+        c_dep, op_handler=LeakageUint8Magic(), batch_size=bsz_dep, seed=8406, _engine="branches", _probe=False
+    )
+    sim_dep.run()
+    fr_dep = sim_dep._branch_counters()["faults_realized"]
+    # On 1 qubit, each shot has at most 1 non-identity Pauli -> pauli_faults MUST equal shots_with_fault exactly!
+    assert fr_dep["pauli_faults"] == fr_dep["shots_with_fault"]
+    assert abs(fr_dep["pauli_faults"] / bsz_dep - 0.75) < 0.04
+    # Multi-batch delta for shots_with_fault
+    sim_dep.clear()
+    sim_dep.run()
+    fr_dep2 = sim_dep._branch_counters()["faults_realized"]
+    delta_swf = fr_dep2["shots_with_fault"] - fr_dep["shots_with_fault"]
+    assert delta_swf == fr_dep2["pauli_faults"] - fr_dep["pauli_faults"]
+    assert 0 < delta_swf <= bsz_dep
 
 
 def test_benchmark_bench_magic_suite_jsonl_sc_and_rand(tmp_path: Path) -> None:
@@ -545,7 +581,7 @@ def test_benchmark_bench_magic_suite_jsonl_sc_and_rand(tmp_path: Path) -> None:
     assert engine_names.count("magicside_branches") == 2
 
     for rec in sc_recs:
-        assert rec["schema"] == "stimside-paper-results/1"
+        assert rec["schema"] == "stimside-paper-results/2"
         assert rec["figure"] == "bench_magic_suite"
         assert rec["status"] == "ok"
         assert "error" not in rec
@@ -554,6 +590,7 @@ def test_benchmark_bench_magic_suite_jsonl_sc_and_rand(tmp_path: Path) -> None:
         assert set(eng.keys()) >= {"name", "version", "package_version", "options"}
         assert eng["version"].startswith("stimside@")
         assert isinstance(eng["options"], dict)
+        assert set(eng["options"].keys()) >= {"engine_requested", "early_stop", "fast_leakage", "max_components"}
 
         wl = rec["workload"]
         assert set(wl.keys()) >= {"id", "file", "sha256", "qubits", "params"}
@@ -603,9 +640,16 @@ def test_benchmark_bench_magic_suite_jsonl_sc_and_rand(tmp_path: Path) -> None:
             "accepted",
             "first_det",
             "metrics_shots",
+            "engine_used",
+            "probe_tripped",
+            "switched_batches",
+            "parked_shots",
             "store_states",
+            "store_bytes",
+            "store_clears",
             "peak_branches",
             "faults_by_type",
+            "shots_with_fault",
             "branch_counters",
         }
         assert met["shots_per_s"] > 0.0
@@ -614,19 +658,39 @@ def test_benchmark_bench_magic_suite_jsonl_sc_and_rand(tmp_path: Path) -> None:
         assert isinstance(met["first_det"], list) and sum(met["first_det"]) == met["metrics_shots"]
 
         if eng["name"] == "magicside_branches":
+            assert eng["options"]["engine_requested"] == "branches"
+            assert eng["options"]["early_stop"] is False
+            assert eng["options"]["fast_leakage"] is False
+            assert isinstance(eng["options"]["max_components"], int)
+            assert met["engine_used"] == "branches"
+            assert met["probe_tripped"] is False
+            assert met["switched_batches"] == 0
+            assert met["parked_shots"] == 0
             assert isinstance(met["store_states"], int) and met["store_states"] >= 1
+            assert isinstance(met["store_bytes"], int) and met["store_bytes"] > 0
+            assert isinstance(met["store_clears"], int) and met["store_clears"] >= 0
             assert isinstance(met["peak_branches"], int) and met["peak_branches"] >= 1
             assert set(met["faults_by_type"].keys()) == {"P", "L", "S2", "S3"}
             assert met["faults_by_type"]["L"] is None
+            assert isinstance(met["shots_with_fault"], int) and met["shots_with_fault"] >= 0
             bc = met["branch_counters"]
             assert isinstance(bc, dict)
             assert set(bc.keys()) == EXPECTED_18_KEYS
             assert set(bc["transitions_new"].keys()) == EXPECTED_8_KINDS
             assert set(bc["transitions_hit"].keys()) == EXPECTED_8_KINDS
-            assert set(bc["faults_realized"].keys()) == EXPECTED_3_FAULTS
+            assert set(bc["faults_realized"].keys()) == EXPECTED_4_FAULTS
             assert bc["engine_used"] == "branches"
             assert isinstance(bc["probe"], dict) and bc["probe"]["tripped"] is False
+        elif eng["name"] == "magicside_terms":
+            assert eng["options"]["engine_requested"] == "terms"
+            assert eng["options"]["fast_leakage"] is False
+            assert met["engine_used"] == "terms"
+            assert met["probe_tripped"] is None
+            assert met["store_states"] is None
         else:
+            assert eng["options"]["engine_requested"] is None
+            assert eng["options"]["fast_leakage"] is None
+            assert met["engine_used"] is None
             assert met["store_states"] is None
             assert met["peak_branches"] is None
             assert met["faults_by_type"] is None
@@ -643,11 +707,15 @@ def test_benchmark_bench_magic_suite_jsonl_sc_and_rand(tmp_path: Path) -> None:
     by_engine = {r["engine"]["name"]: r for r in rand_recs}
     assert set(by_engine.keys()) == {"magicside_terms", "magicside_branches"}
     assert by_engine["magicside_terms"]["status"] == "ok"
+    assert by_engine["magicside_terms"]["engine"]["options"]["fast_leakage"] is None
     assert by_engine["magicside_terms"]["metrics"]["steady_shots_per_s"] > 0.0
 
     rb = by_engine["magicside_branches"]
-    assert rb["schema"] == "stimside-paper-results/1"
+    assert rb["schema"] == "stimside-paper-results/2"
     assert rb["status"] == "ok"
+    assert rb["engine"]["options"]["fast_leakage"] is None
+    assert rb["metrics"]["engine_used"] == "terms"
+    assert rb["metrics"]["probe_tripped"] is True
     assert rb["run"]["shots"] > 0
     assert rb["metrics"]["shots_per_s"] > 0.0
     assert rb["metrics"]["steady_shots_per_s"] > 0.0
@@ -739,4 +807,35 @@ def test_benchmark_compare_magic_engines_cli_synthetic(tmp_path: Path) -> None:
     assert set(cnt.keys()) == EXPECTED_18_KEYS
     assert set(cnt["transitions_new"].keys()) == EXPECTED_8_KINDS
     assert set(cnt["transitions_hit"].keys()) == EXPECTED_8_KINDS
-    assert set(cnt["faults_realized"].keys()) == EXPECTED_3_FAULTS
+    assert set(cnt["faults_realized"].keys()) == EXPECTED_4_FAULTS
+
+
+def test_benchmark_check_identical_shots_and_p1_p3_cli(tmp_path: Path) -> None:
+    """IP10: Smoke-test `check_identical_shots.py` and `bench_branch_p1_p3.py` CLIs."""
+    src_dir, bdir = _pkg_and_benchmarks()
+    if bdir is None:
+        pytest.skip("benchmarks/ directory not present (wheel-only install)")
+    synth = tmp_path / "tiny.stim"
+    synth.write_text("R 0 1 2\nH 0 1 2\nI[CCZ] 0 1 2\nDEPOLARIZE1(0.05) 0 1 2\nH 0 1 2\nM 0 1 2\nDETECTOR rec[-1]\n")
+    out_id = tmp_path / "identical.json"
+    res_id = _run_bench_subprocess(
+        src_dir, bdir / "check_identical_shots.py",
+        ["--circuit", str(synth), "--shots", "128", "--batch-size", "64", "--seed", "19", "--json-out", str(out_id)],
+    )
+    assert res_id.returncode == 0, f"stdout={res_id.stdout}\nstderr={res_id.stderr}"
+    rep = json.loads(out_id.read_text(encoding="utf-8"))
+    assert rep["shots_agreed"] == 128 and rep["total_shots"] == 128
+    assert rep["bits_agreed"] == rep["total_bits"] and rep["total_bits"] == 384
+
+    out_p = tmp_path / "targets.jsonl"
+    res_p = _run_bench_subprocess(
+        src_dir, bdir / "bench_branch_p1_p3.py",
+        ["--mode", "targets", "--rounds", "1", "--jsonl", str(out_p)],
+    )
+    assert res_p.returncode == 0, f"stdout={res_p.stdout}\nstderr={res_p.stderr}"
+    lines = [json.loads(ln) for ln in out_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) == 8  # 6 disjoint CCZ + 2 random T
+    assert all(r["schema"] == "stimside-paper-results/2" and r["status"] == "ok" for r in lines)
+    rand_rows = [r for r in lines if r["workload"]["id"].startswith("rand_n")]
+    assert len(rand_rows) == 2
+    assert all(r["metrics"]["probe_tripped"] is True and r["metrics"]["engine_used"] == "terms" for r in rand_rows)

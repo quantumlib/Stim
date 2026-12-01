@@ -329,54 +329,94 @@ print(res_fault.diagnostics.peak_terms, res_fault.diagnostics.cache_hits)
 - **Private switch & API stability:** `MagicsideSimulator` includes an opt-in stabilizer-branch
   engine (Method C) for `fault_mode="DIRECT"`, `backend="STREAM"`. The default remains the term
   engine (`"terms"`), keeping `stimside.__all__` (38 top-level exports), `MagicsideSampler` public
-  keyword arguments, and pre-existing golden digests unchanged. Enable it process-wide via
-  `STIMSIDE_MAGICSIDE_ENGINE="branches"` (initialized into
-  `stimside.simulator_magic._BRANCH_ENGINE`, default `False`; `""` or `"terms"` selects `False`,
-  `"branches"` selects `True`, and invalid values raise `ValueError`) or per instance via private
-  keyword-only `MagicsideSimulator(..., _engine="branches")` (`"terms"`, `"branches"`, or `None`;
-  re-checked on every `clear()`).
-- **Architecture & C++17 kernel:** Core state evolution runs in a minimal-bloat C++17 engine in
-  `_native/branch_kernels.hpp` compiled into `libmagic_kernels.so` (`mbr_*` symbols, ABI sentinel
-  `mbr_abi_v1`, `-ffp-contract=off`), combining a moving unitary-only Clifford frame, per-shot
-  multi-word Pauli frames, a trie transition store with exact-key sub-caches, and multi-branch
-  GF(2) measurement absorption (with no permanent duplicate pure-Python fallback engine shipped in
-  `src/stimside`).
+  keyword arguments, and default-engine golden digests outside `magic_branch` unchanged (aside from
+  `c08_magic_with_leakage/magic_sync`, updated for the `I[CCZ]` skip rule). Enable it process-wide
+  via `STIMSIDE_MAGICSIDE_ENGINE="branches"` (validated when a `MagicsideSimulator` is built, not at
+  import; `""` or `"terms"` selects `"terms"`, `"branches"` selects `"branches"`, and typos raise
+  `ValueError` on construction) or per instance via private keyword-only
+  `MagicsideSimulator(..., _engine="branches")` (`"terms"`, `"branches"`, or `None`; re-checked on
+  every `clear()`).
+- **Architecture & C++17 kernel:** Core state evolution runs in C++17
+  (`_native/branch_kernels.hpp` compiled into `libmagic_kernels.so`, 23 production `mbr_*` exports,
+  ABI sentinel `mbr_abi_v2` verified via `branch_abi_ok()` on store creation, `-ffp-contract=off`),
+  combining a lazy moving unitary-only Clifford frame, per-shot multi-word Pauli frames, sparse
+  noise sampling (`NoiseBlock`), a bounded trie transition store with shared measurement Pauli keys
+  and content-based state merging, bounded split search, rank-based Clifford detection, and
+  multi-branch GF(2) measurement absorption (24 test-only exports live outside wheels in
+  `test_data/branch_test_api/`).
+- **Limits, probe & switch during sampling:**
+  - **Default limits:** In branch mode, `max_components=None` defaults to **256** branches per node
+    (an explicit `max_components` is respected, and lowering it on a warm store enforces the new cap
+    on cache hits and clears when needed). A store work limit of **`1_500_000`** operations (resolve
+    leaves, split-search steps, and measurement pairwise overlaps) is armed only during the probe.
+  - **Pre-sampling probe (`_probe=True` default, `_probe=False` skips):** On the first `run()`, the
+    simulator runs throw-away batches (~1,000 shots) from an independent derived seed stream on a
+    fresh store and discards the probe's shots in every case. If a limit trips, it emits one
+    `MagicsideEngineWarning` (naming the instruction, count, limit, and `_engine="terms"`) and
+    switches the simulator and later copies permanently to the term engine (matching
+    `_engine="terms"` bit for bit). Passing `on_budget_exceeded="raise"` or a `query_budget` raises
+    `QueryBudgetExceededError` instead of switching.
+  - **Mid-sampling switch & lockstep (`_lockstep=True`):** If a batch trips `max_components` during
+    sampling (and `on_budget_exceeded` was not explicitly `"raise"`), the simulator never re-draws
+    the batch: it emits one `MagicsideEngineWarning`, replays the exact same batch on the term
+    engine in lockstep mode (`_lockstep=True`, following the branch engine's draw schedule), checks
+    that all pre-trip measurement columns agree bit for bit, and delivers the batch (staying on
+    lockstep terms after 8 tripped batches with a second warning). With `_lockstep=True` on
+    `_engine="terms"`, both engines produce identical measurement records for the same seed
+    (`256,128` shots / `3,671,296` bits checked with `0` mismatches via
+    `benchmarks/check_identical_shots.py`).
+- **Early stop for postselected shots (opt-in):** Pass `_postselected_detectors` (detector indices
+  or boolean mask) to `MagicsideSimulator`, or `_early_stop=True` to `MagicsideSampler` (which
+  forwards the task's `postselection_mask`). Shots whose listed detector fires are parked right
+  after that `DETECTOR` instruction in both engines: the firing detector is reported, later
+  records/detectors/observables are zeroed, kept shots are bit-identical without a loss handler
+  (and have the same distribution with one), and `sim._get_parked_mask()` returns the per-shot
+  parked flag of the last batch. Note: with `_early_stop=True`, `MagicsideSampler`'s
+  `leakage_count` counts a parked shot's leaks only up to its stop point.
 - **Loss semantics (`LeakageUint8Magic`):** Under `unconditional_condition_on_U=True` (default),
   `I[CCZ]` triples with any leaked qubit (`state >= 2`) are skipped whole per shot without warning,
-  while `I[T]` and `I[T_DAG]` apply unconditionally across all shots to the frozen computational
-  state with a `UserWarning`. Under `unconditional_condition_on_U=False`, `I[T]`, `I[T_DAG]`, and
-  `I[CCZ]` all apply unconditionally with a `UserWarning`.
-- **Unsupported combinations & limits:** Construction raises `ValueError` for `backend="QUERY"`,
-  `fault_mode="SELECTOR"`, non-`None` `fault_realizations`, or `sync_tableside_rng=True`. Calling
-  `interactive_do`, `finish_interactive_run`, `get_qfe_expansion`, or `get_state_expansions` raises
-  `NotImplementedError` (private `_get_branch_state(shot)` provides branch-state inspection).
-  `state_vector` (`get_statevector`) supports `num_qubits <= 26` and raises `ValueError` when
-  `n > 26`. `max_components` caps branch count per node and raises `QueryBudgetExceededError` under
-  `on_budget_exceeded="raise"` (default; uncapped when `max_components is None` or
-  `on_budget_exceeded != "raise"`).
-- **Numerics, store cap, determinism & copying:** Branch weights use `complex128` renormalized
-  after every measurement, with `1e-13` relative branch pruning and impossible-outcome threshold,
-  probability conservation check `|p0 + p1 - 1| <= 1e-8` raising `FloatingPointError`, and
-  `-ffp-contract=off`. The trie cap `_BRANCH_STORE_MAX_NODES = 300_000` (300,000 nodes) is checked
-  only at batch start (`clear()`), never mid-batch, with no pre-filling. Fixed per-batch outcome
-  RNG draws guarantee bit-identical outputs for identical seeds across warm, cold
-  (`_BRANCH_STORE_MAX_NODES = 0`), and small-cap stores (statistically equivalent to, not
-  bit-identical with, the term engine; `m2d_reference_mode` is unchanged). `copy.copy(sim)`
-  deep-copies per-batch state and shares the `threading.RLock`-guarded store safely: a sole owner
-  clears in-place on cap overflow, while a shared owner detaches into a fresh store so sibling
-  copies' node IDs never dangle; stores active on another thread across `os.fork()` are poisoned in
-  the child and raise `RuntimeError`.
-- **Diagnostic counters & benchmarks:** `sim._branch_counters()` returns a `dict` with 14 keys:
-  `store_nodes`, `store_bytes_estimate`, `store_clears`, `transitions_new` and `transitions_hit`
-  (each keyed by `T`, `CCZ`, `SKIP`, `CFAULT`, `MEAS`, `PEEK`, `POST`, `URESET`), `resolve_calls`,
-  `splits`, `subcache_hits`, `subcache_misses`, `meas_definite`, `meas_absorbed`, `meas_forked`,
-  `branches_hist`, and `faults_realized` (keyed by `pauli_faults`, `skipped_gates`,
-  `skipped_cczs`). `sim._branch_peak_per_shot()` returns the last batch's per-shot peak branch
-  count as an `int16` array of shape `(batch_size,)` (both raise `RuntimeError` outside branch
-  mode). See `benchmarks/README.md` for pinned-core P1–P4 results (`6.89×` warm / `4.16×` cold on
-  W2m Pauli `1e-3`, `0.50 GiB` max peak RSS with loss `1e-3`, `0.998×` default-engine P4),
-  `benchmarks/compare_magic_engines.py`, and `benchmarks/bench_magic_suite.py` (`branch` mode and
-  `--jsonl` `stimside-paper-results/1` output).
+  and `LeakageUint8Magic(fast_leakage=True)` enables single-qubit acceleration on circuits with
+  `I[CCZ]` (reducing W2m loss peak branches from `128` to `8`). `I[T]` and `I[T_DAG]` apply
+  unconditionally across all shots to the frozen computational state with a warn-once `UserWarning`
+  per run (under `unconditional_condition_on_U=False`, `I[T]`, `I[T_DAG]`, and `I[CCZ]` all act
+  unconditionally with the warning).
+- **Where each engine is faster (pinned `taskset -c 0`, 3 interleaved rounds, `AMD EPYC 7B13`):**
+  - **Branch engine faster:** Structured QEC and cultivation with magic gates—W2m Pauli `1e-3` at
+    `B=4096` (`1M` shots): **`187.3k`** vs `9.5k` sps (**19.6×** full; **`218.7k`** = **22.9×**
+    with early stop); W2m loss `1e-3` with `fast_leakage=True`: **`39.4k`** vs `5.5k` sps
+    (**7.2×** full; **`55.1k`** = **10.0×** with early stop); X-memory `d=3` with `k=0..6` T gates:
+    **`3.3×–4.0×`** at `B=64`, **`4.6×–6.2×`** at `B=256`, **`7.5×–12.4×`** at `B=4096`; leaky
+    surface code `d=3`: **`1.44×`** at `B=64` (`4,515` vs `3,140` sps) and **`1.89×`** at `B=4096`.
+  - **Term engine or Cosetside faster:** High-distance leaky Clifford circuits (`sc_d5`: `795–3,713`
+    vs `806–4,601` sps across `B=64..4096`; `sc_d7`: `169–395` vs `242–986` sps—where
+    `CosetsideSimulator` reaches `3,193` sps on `sc_d5` at `B=64`; use `CosetsideSimulator` or
+    `_engine="terms"`), and unstructured random T circuits (`rand_n10`/`rand_n12`, where the probe
+    trips in `<0.5 s` and completes via the term engine at `~190–918` sps).
+- **Store caps, memory per worker, determinism & copying:** Both the node cap
+  (`_BRANCH_STORE_MAX_NODES = 300_000`) and byte cap (`_BRANCH_STORE_MAX_BYTES = 512 MiB`, covering
+  native store plus Python frame trie and event tables) are checked at batch start (`clear()`),
+  never mid-batch. Each `sinter.collect` worker owns its own independent store (~`100–470 MiB` peak
+  RSS per worker on W2m 1M-shot runs; budget up to ~`512 MiB` plus Python overhead per worker).
+  Branch mode uses its own sparse noise stream (`magic_branch` golden digests reflect the IP11
+  outcome rule and IP5 sparse noise stream) and stays bit-identical across warm, cold
+  (`_BRANCH_STORE_MAX_NODES = 0`), and small-cap stores for identical seeds. `BranchStore` and
+  `BranchState` refuse `copy` and `pickle`; `copy.copy(sim)` shares the `RLock`-guarded store
+  safely, detaching shared owners on clear, and stores busy across `os.fork()` are poisoned in the
+  child. Non-default `atol` is rejected in branch mode (`ValueError`), as are `backend="QUERY"`,
+  `fault_mode="SELECTOR"`, non-`None` `fault_realizations`, `sync_tableside_rng=True`, and
+  `state_vector` for `num_qubits > 26`.
+- **Diagnostic counters & benchmarks:** `sim._branch_counters()` returns 18 keys (working even
+  after a probe or mid-sampling switch to terms): `store_nodes`, `store_bytes_estimate` (native +
+  Python tables), `store_clears`, `transitions_new` and `transitions_hit` (each keyed by `T`,
+  `CCZ`, `SKIP`, `CFAULT`, `MEAS`, `PEEK`, `POST`, `URESET`; these count **distinct keys per batch
+  call**, not shots, so they depend on batch size), `resolve_calls`, `splits`, `subcache_hits`,
+  `subcache_misses`, `meas_definite`, `meas_absorbed`, `meas_forked`, `branches_hist` (the
+  **per-shot peak** branch count histogram), `faults_realized` (`pauli_faults` with handler Y
+  counted once, `skipped_gates`, `skipped_cczs`, and `shots_with_fault`), `engine_used`, `probe`,
+  `switched_batches`, and `parked_shots`. `sim._branch_peak_per_shot()` returns the last batch's
+  per-shot peak as `int16[(batch_size,)]`. See `benchmarks/README.md` for P1–P3, `B=64..16384`
+  sweeps, `benchmarks/bench_branch_p1_p3.py`, `benchmarks/check_identical_shots.py`, and
+  `stimside-paper-results/2` JSONL output in `benchmarks/bench_magic_suite.py`.
 
 ### Detector & Observable Conversion (`m2d_reference_mode`)
 
