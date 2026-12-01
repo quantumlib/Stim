@@ -101,7 +101,7 @@ button (now labelled "Hide Import/Export") again.
 - `y+#`: Put a Y-type Pauli propagation marker at the current selection for the indexed Pauli product.
 - `z+#`: Put a Z-type Pauli propagation marker at the current selection for the indexed Pauli product.
 - `d+#`: Converts the indexed Pauli product into a circuit `DETECTOR` declaration.
-- `o+#`: Converts the indexed Pauli product into a circuit `OBSERVABLE_INCLUDE` declaration.
+- `o+#`: Converts the indexed Pauli product into a circuit `OBSERVABLE_INCLUDE` declaration, using the smallest nonnegative observable index not already present in the circuit.
 - `j+#`: Picks a `DETECTOR` or `OBSERVABLE_INCLUDE` declaration touching the current selection and converts it into a tracked Pauli product.
 - `k+#`: Add a marker to any dissipative gate that the indexed Pauli product overlaps in the current layer.
 

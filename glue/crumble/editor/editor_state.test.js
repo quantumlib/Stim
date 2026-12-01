@@ -313,7 +313,7 @@ test('editor_state.writeMarkerToDetector_mxx', () => {
     `));
 });
 
-test('editor_state.writeMarkerToObservable_mxx', () => {
+test('editor_state.writeMarkerToObservable_no_existing_observables_multiple_terms', () => {
     let state = new EditorState(undefined);
     state.commit(Circuit.fromStimCircuit(`
         QUBIT_COORDS(1, 1) 0
@@ -321,16 +321,16 @@ test('editor_state.writeMarkerToObservable_mxx', () => {
         QUBIT_COORDS(2, 1) 2
         QUBIT_COORDS(2, 2) 3
         R 0 1 2 3
-        #!pragma MARKZ(0) 0 1 2 3
+        #!pragma MARKZ(7) 0 1 2 3
         TICK
         MXX 0 2 1 3
-        #!pragma MARKX(0) 0 2 3 1
+        #!pragma MARKX(7) 0 2 3 1
         TICK
         MYY 3 2 1 0
-        #!pragma MARKY(0) 1 0 3 2
+        #!pragma MARKY(7) 1 0 3 2
     `));
-    state.writeMarkerToObservable(false, 0);
-    assertThat(state.copyOfCurCircuit()).isEqualTo(Circuit.fromStimCircuit(`
+    let before = state.copyOfCurCircuit();
+    let after = Circuit.fromStimCircuit(`
         QUBIT_COORDS(1, 1) 0
         QUBIT_COORDS(1, 2) 1
         QUBIT_COORDS(2, 1) 2
@@ -341,6 +341,69 @@ test('editor_state.writeMarkerToObservable_mxx', () => {
         TICK
         MYY 3 2 1 0
         OBSERVABLE_INCLUDE(0) rec[-1] rec[-2] rec[-3] rec[-4]
+    `);
+
+    state.writeMarkerToObservable(true, 7);
+    assertThat(state.obs_val_draw_state.get().circuit).isEqualTo(after);
+    assertThat(state.copyOfCurCircuit()).isEqualTo(before);
+
+    state.writeMarkerToObservable(false, 7);
+    assertThat(state.copyOfCurCircuit()).isEqualTo(after);
+    state.undo();
+    assertThat(state.copyOfCurCircuit()).isEqualTo(before);
+    state.redo();
+    assertThat(state.copyOfCurCircuit()).isEqualTo(after);
+});
+
+test('editor_state.writeMarkerToObservable_id_collision', () => {
+    let state = new EditorState(undefined);
+    state.commit(Circuit.fromStimCircuit(`
+        QUBIT_COORDS(0, 0) 0
+        QUBIT_COORDS(1, 0) 1
+        R 0 1
+        #!pragma MARKZ(0) 1
+        TICK
+        M 0 1
+        OBSERVABLE_INCLUDE(0) rec[-2]
+        #!pragma MARKZ(0) 1
+    `));
+    state.writeMarkerToObservable(false, 0);
+    assertThat(state.copyOfCurCircuit()).isEqualTo(Circuit.fromStimCircuit(`
+        QUBIT_COORDS(0, 0) 0
+        QUBIT_COORDS(1, 0) 1
+        R 0 1
+        TICK
+        M 0 1
+        OBSERVABLE_INCLUDE(0) rec[-2]
+        OBSERVABLE_INCLUDE(1) rec[-1]
+    `));
+});
+
+test('editor_state.writeMarkerToObservable_sparse_ids', () => {
+    let state = new EditorState(undefined);
+    state.commit(Circuit.fromStimCircuit(`
+        QUBIT_COORDS(0, 0) 0
+        QUBIT_COORDS(1, 0) 1
+        QUBIT_COORDS(2, 0) 2
+        R 0 1 2
+        #!pragma MARKZ(9) 2
+        TICK
+        M 0 1 2
+        OBSERVABLE_INCLUDE(0) rec[-3]
+        OBSERVABLE_INCLUDE(2) rec[-2]
+        #!pragma MARKZ(9) 2
+    `));
+    state.writeMarkerToObservable(false, 9);
+    assertThat(state.copyOfCurCircuit()).isEqualTo(Circuit.fromStimCircuit(`
+        QUBIT_COORDS(0, 0) 0
+        QUBIT_COORDS(1, 0) 1
+        QUBIT_COORDS(2, 0) 2
+        R 0 1 2
+        TICK
+        M 0 1 2
+        OBSERVABLE_INCLUDE(0) rec[-3]
+        OBSERVABLE_INCLUDE(2) rec[-2]
+        OBSERVABLE_INCLUDE(1) rec[-1]
     `));
 });
 
