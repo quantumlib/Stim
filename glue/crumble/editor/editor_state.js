@@ -637,7 +637,14 @@ class EditorState {
 
     _writeMarkerToDetOrObs(preview, marker_index, isDet) {
         let newCircuit = this.copyOfCurCircuit();
-        let argIndex = isDet ? newCircuit.collectDetectorsAndObservables(false).dets.length : marker_index;
+        let {dets, obs} = newCircuit.collectDetectorsAndObservables(false);
+        let argIndex = dets.length;
+        if (!isDet) {
+            argIndex = 0;
+            while (obs.has(argIndex)) {
+                argIndex += 1;
+            }
+        }
         let prop = PropagatedPauliFrames.fromCircuit(newCircuit, marker_index);
 
         for (let k = 0; k < newCircuit.layers.length; k++) {
