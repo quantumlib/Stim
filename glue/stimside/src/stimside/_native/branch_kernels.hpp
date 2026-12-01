@@ -1,11 +1,27 @@
 // Copyright 2026 Google LLC
 //
-// Stabilizer-branch engine (Method C) C++17 primitives and C ABI (`mbr_*`).
-// Included ONCE at the end of magic_kernels.cpp (after magic_engine.hpp).
+// Stabilizer-branch engine (Method C) C++17 primitives and production C ABI (`mbr_*`).
+// Included ONCE at the end of magic_kernels.cpp (after magic_engine.hpp), and also
+// included by the test-only translation unit `test_data/branch_test_api/branch_test_kernels.cpp`.
 // All internal structs and helpers live in `namespace { namespace mbr { ... } }`
 // for internal linkage and complete isolation from qfe_core.hpp and magic_engine.hpp.
-// Reuses qfe_core.hpp bit-word helpers and magic_engine.hpp overflow guards without
-// modifying qfe_core.hpp.
+//
+// Production C ABI exports (23 symbols, ABI version `mbr_abi_v2`):
+//   Version & leak counters (3):
+//     mbr_abi_v2, mbr_live_states, mbr_live_stores
+//   State inspection/cleanup for handles returned by mbr_store_node_branch (3):
+//     mbr_state_destroy, mbr_state_header, mbr_state_export_arrays
+//   Store lifecycle, limits, inspection & counters (12):
+//     mbr_store_create, mbr_store_destroy, mbr_store_clear,
+//     mbr_store_set_max_components, mbr_store_set_work_limit, mbr_store_work_info,
+//     mbr_store_node_count, mbr_store_node_info, mbr_store_node_branch,
+//     mbr_store_node_pending, mbr_store_node_dense, mbr_store_counters
+//   Vectorized batch-walk kernels (5):
+//     mbr_batch_step_rotations, mbr_batch_step_qturns, mbr_batch_step_meas,
+//     mbr_batch_step_peek, mbr_batch_step_postselect
+//
+// The 24 test-only differential/oracle exports live in
+// `glue/stimside/test_data/branch_test_api/branch_test_kernels.cpp`.
 
 #pragma once
 
@@ -33,6 +49,17 @@ constexpr int32_t kErrOom = -2;
 constexpr int32_t kErrFloatDrift = -3;
 constexpr int32_t kErrBudget = -4;
 constexpr int32_t kErrWorkBudget = -5;
+
+template <typename Fn>
+inline int32_t mbr_catch_rc(Fn&& fn) noexcept {
+    try {
+        return fn();
+    } catch (const std::bad_alloc&) {
+        return kErrOom;
+    } catch (...) {
+        return kErrInvalidArg;
+    }
+}
 
 constexpr size_t kMaxQubits = static_cast<size_t>(std::numeric_limits<int32_t>::max());
 constexpr size_t kMaxDenseQubits = 26U;
@@ -92,25 +119,10 @@ inline void write_u32_le(uint8_t* dst, uint32_t v) noexcept {
     dst[3] = static_cast<uint8_t>((v >> 24U) & 0xFFU);
 }
 
-inline uint32_t read_u32_le(const uint8_t* src) noexcept {
-    return static_cast<uint32_t>(src[0])
-        | (static_cast<uint32_t>(src[1]) << 8U)
-        | (static_cast<uint32_t>(src[2]) << 16U)
-        | (static_cast<uint32_t>(src[3]) << 24U);
-}
-
 inline void write_u64_le(uint8_t* dst, uint64_t v) noexcept {
     for (size_t i = 0; i < 8U; ++i) {
         dst[i] = static_cast<uint8_t>((v >> (i * 8U)) & 0xFFULL);
     }
-}
-
-inline uint64_t read_u64_le(const uint8_t* src) noexcept {
-    uint64_t v = 0ULL;
-    for (size_t i = 0; i < 8U; ++i) {
-        v |= static_cast<uint64_t>(src[i]) << (i * 8U);
-    }
-    return v;
 }
 
 // Multi-word Pauli helpers (directly reused by WP3 resolve / absorption / store).
@@ -194,40 +206,6 @@ inline MbrState make_zero(size_t n_qubits) {
     return s;
 }
 
-inline bool validate_state(const MbrState& s) noexcept {
-    if (s.n_qubits == 0U || s.n_qubits > kMaxQubits) return false;
-    if (s.nw != n_words_for_qubits(s.n_qubits)) return false;
-    if (s.d > s.n_qubits) return false;
-    size_t a_elems = 0U, g_elems = 0U;
-    if (!mul_within(s.d, s.nw, kMaxElems, a_elems)) return false;
-    if (!mul_within(s.d, s.d, kMaxElems, g_elems)) return false;
-    if (s.h.size() != s.nw || s.A.size() != a_elems || s.ell.size() != s.d
-        || s.Gamma.size() != g_elems || s.piv.size() != s.d) {
-        return false;
-    }
-    if (!tail_clear(s.h.data(), s.n_qubits, s.nw)) return false;
-    const size_t d = s.d, nw = s.nw;
-    for (size_t j = 0; j < d; ++j) {
-        if (!tail_clear(&s.A[j * nw], s.n_qubits, nw)) return false;
-        if (s.ell[j] >= 4U) return false;
-        if (s.piv[j] < 0 || static_cast<size_t>(s.piv[j]) >= s.n_qubits) return false;
-        if (s.Gamma[j * d + j] != 0U) return false;
-        for (size_t k = j + 1U; k < d; ++k) {
-            const uint8_t gjk = s.Gamma[j * d + k];
-            if (gjk > 1U || gjk != s.Gamma[k * d + j]) return false;
-        }
-    }
-    // Checking A[piv[j], k] == delta_{jk} for all j, k also implies piv[j] are distinct.
-    for (size_t j = 0; j < d; ++j) {
-        const int32_t pj = s.piv[j];
-        for (size_t k = 0; k < d; ++k) {
-            const uint8_t expected = (j == k) ? 1U : 0U;
-            if (get_bit(&s.A[k * nw], pj) != expected) return false;
-        }
-    }
-    return true;
-}
-
 inline bool is_rcef(const MbrState& s) noexcept {
     const size_t d = s.d, nw = s.nw;
     for (size_t j = 0; j < d; ++j) {
@@ -237,14 +215,6 @@ inline bool is_rcef(const MbrState& s) noexcept {
             const uint8_t expected = (j == k) ? 1U : 0U;
             if (get_bit(&s.A[j * nw], s.piv[k]) != expected) return false;
         }
-    }
-    return true;
-}
-
-inline bool is_canonical(const MbrState& s) noexcept {
-    if (!is_rcef(s)) return false;
-    for (size_t j = 0; j < s.d; ++j) {
-        if (get_bit(s.h.data(), s.piv[j]) != 0U) return false;
     }
     return true;
 }
@@ -775,76 +745,6 @@ inline std::string serialize_canonical_str(const MbrState& s) {
     return out;
 }
 
-inline bool deserialize_canonical(const uint8_t* buf, size_t len, MbrState& out) {
-    if (buf == nullptr || len < 8U) return false;
-    const uint32_t n32 = read_u32_le(buf);
-    const uint32_t d32 = read_u32_le(buf + 4U);
-    if (n32 == 0U || static_cast<size_t>(n32) > kMaxQubits || d32 > n32) return false;
-    const size_t n = static_cast<size_t>(n32);
-    const size_t d = static_cast<size_t>(d32);
-    const size_t nw = n_words_for_qubits(n);
-    size_t a_elems = 0U, g_elems = 0U;
-    if (!mul_within(d, nw, kMaxElems, a_elems)) return false;
-    if (!mul_within(d, d, kMaxElems, g_elems)) return false;
-    size_t expected = 0U;
-    if (!checked_canonical_key_size(n, d, expected)) return false;
-    if (len != expected) return false;
-
-    MbrState st;
-    st.n_qubits = n;
-    st.nw = nw;
-    st.d = d;
-    st.h.resize(nw);
-    st.A.resize(a_elems);
-    st.ell.resize(d);
-    st.Gamma.assign(g_elems, 0U);
-    st.piv.resize(d);
-
-    const uint8_t* p = buf + 8U;
-    for (size_t w = 0; w < nw; ++w) {
-        st.h[w] = read_u64_le(p);
-        p += 8U;
-    }
-    if (!tail_clear(st.h.data(), n, nw)) return false;
-
-    for (size_t i = 0; i < a_elems; ++i) {
-        st.A[i] = read_u64_le(p);
-        p += 8U;
-    }
-    for (size_t j = 0; j < d; ++j) {
-        if (!tail_clear(&st.A[j * nw], n, nw)) return false;
-        const int32_t piv_j = first_set_bit_in_words(&st.A[j * nw], nw);
-        if (piv_j < 0) return false;
-        if (j > 0U && st.piv[j - 1U] >= piv_j) return false;
-        st.piv[j] = piv_j;
-    }
-    if (d > 0U) {
-        std::memcpy(st.ell.data(), p, d);
-        p += d;
-        for (size_t j = 0; j < d; ++j) {
-            if (st.ell[j] >= 4U) return false;
-        }
-    }
-    const size_t n_tri = (d >= 2U) ? ((d * (d - 1U)) / 2U) : 0U;
-    const size_t g_bytes = (n_tri + 7U) >> 3U;
-    if (g_bytes > 0U) {
-        const size_t rem_bits = n_tri & 7U;
-        if (rem_bits != 0U && (p[g_bytes - 1U] >> rem_bits) != 0U) return false;
-        size_t bit = 0U;
-        for (size_t j = 0; j < d; ++j) {
-            for (size_t k = j + 1U; k < d; ++k) {
-                const uint8_t val = static_cast<uint8_t>((p[bit >> 3U] >> (bit & 7U)) & 1U);
-                st.Gamma[j * d + k] = val;
-                st.Gamma[k * d + j] = val;
-                ++bit;
-            }
-        }
-    }
-    if (!is_canonical(st)) return false;
-    out = std::move(st);
-    return true;
-}
-
 // Assumes |a> and |b> are equal up to global phase; returns <a|b> = (-i)^{Q_a(v)}.
 inline MbrComplex same_phase_assumed(const MbrState& a, const MbrState& b) {
     const size_t d = a.d;
@@ -858,35 +758,6 @@ inline MbrComplex same_phase_assumed(const MbrState& a, const MbrState& b) {
     }
     const uint8_t q = qphase(a, v.data());
     return i_pow(static_cast<uint8_t>((4U - q) & 3U));
-}
-
-// True iff |a> and |b> represent the same quantum state up to global phase;
-// if true, out_ratio = <a|b> in {1, i, -1, -i}.
-inline bool same_phase(const MbrState& a, const MbrState& b, MbrComplex& out_ratio) {
-    if (a.n_qubits != b.n_qubits || a.d != b.d) {
-        out_ratio = {0.0, 0.0};
-        return false;
-    }
-    MbrState ca_buf, cb_buf;
-    const MbrState* ca = &a;
-    const MbrState* cb = &b;
-    uint8_t pa = 0U, pb = 0U;
-    if (!is_canonical(a)) {
-        ca_buf = a;
-        pa = canon_phase4(ca_buf);
-        ca = &ca_buf;
-    }
-    if (!is_canonical(b)) {
-        cb_buf = b;
-        pb = canon_phase4(cb_buf);
-        cb = &cb_buf;
-    }
-    if (ca->h == cb->h && ca->A == cb->A && ca->ell == cb->ell && ca->Gamma == cb->Gamma) {
-        out_ratio = i_pow(static_cast<uint8_t>((pb + 4U - pa) & 3U));
-        return true;
-    }
-    out_ratio = {0.0, 0.0};
-    return false;
 }
 
 // Compute <a|b> using precomputed stabilizer generators of `a` (conjugate-linear in a).
@@ -929,37 +800,6 @@ inline MbrComplex overlap_with_gens(
         }
     }
     return cmul(f, same_phase_assumed(a, c_copy));
-}
-
-// Compute <a|b> (conjugate-linear in a, linear in b).
-inline MbrComplex overlap(const MbrState& a, const MbrState& b) {
-    const size_t nw = a.nw;
-    // Sound disjoint-coset shortcut (valid for BOTH canonical and non-canonical states).
-    if (a.d == b.d && a.A == b.A && a.h != b.h) {
-        uint64_t dlt_stack[8], av_stack[8];
-        std::vector<uint64_t> dlt_heap, av_heap;
-        uint64_t* dlt = dlt_stack;
-        uint64_t* av = av_stack;
-        if (nw > 8U) {
-            dlt_heap.resize(nw);
-            av_heap.assign(nw, 0ULL);
-            dlt = dlt_heap.data();
-            av = av_heap.data();
-        } else {
-            std::memset(av, 0, nw * sizeof(uint64_t));
-        }
-        for (size_t w = 0; w < nw; ++w) dlt[w] = a.h[w] ^ b.h[w];
-        for (size_t j = 0; j < a.d; ++j) {
-            if (get_bit(dlt, a.piv[j]) != 0U) {
-                xor_words_inplace(av, &a.A[j * nw], nw);
-            }
-        }
-        if (std::memcmp(av, dlt, nw * sizeof(uint64_t)) != 0) return {0.0, 0.0};
-    }
-    std::vector<uint64_t> gx, gz;
-    std::vector<uint8_t> gk;
-    generators(a, gx, gz, gk);
-    return overlap_with_gens(a, gx.data(), gz.data(), gk.data(), b);
 }
 
 inline bool to_dense(const MbrState& s, bool big_endian, double* out_psi_ri) noexcept {
@@ -1051,10 +891,6 @@ constexpr double kPruneRelTol = 1e-13;
 constexpr double kImpossibleProb = 1e-13;
 constexpr double kDriftTol = 1e-8;
 constexpr size_t kSplitSearchCap = 1500U;
-
-inline uint32_t clz64(uint64_t x) noexcept {
-    return static_cast<uint32_t>(__builtin_clzll(x));
-}
 
 inline MbrComplex cadd(MbrComplex a, MbrComplex b) noexcept {
     return {a.re + b.re, a.im + b.im};
@@ -1167,16 +1003,6 @@ struct ParityVec {
         trim();
     }
 
-    inline size_t bit_length() const noexcept {
-        if (!extra.empty()) {
-            return 64U * extra.size() + static_cast<size_t>(64U - clz64(extra.back()));
-        }
-        if (w0 != 0ULL) {
-            return static_cast<size_t>(64U - clz64(w0));
-        }
-        return 0U;
-    }
-
     inline size_t lowest_bit() const noexcept {
         if (w0 != 0ULL) {
             return static_cast<size_t>(ctz64(w0));
@@ -1215,20 +1041,6 @@ struct ParityVecHash {
         return h;
     }
 };
-
-inline ParityVec parity_from_words(const uint64_t* words, size_t nw) {
-    ParityVec p;
-    if (nw == 0U) return p;
-    p.w0 = words[0];
-    if (nw > 1U) {
-        size_t last = nw;
-        while (last > 1U && words[last - 1U] == 0ULL) --last;
-        if (last > 1U) {
-            p.extra.assign(words + 1U, words + last);
-        }
-    }
-    return p;
-}
 
 inline std::string serialize_parity_set(const std::vector<ParityVec>& O) {
     constexpr size_t kMaxBytes = static_cast<size_t>(std::numeric_limits<std::ptrdiff_t>::max());
@@ -1703,7 +1515,6 @@ struct MbrStore {
     std::vector<MbrBranch> branch_pool;
     std::vector<uint64_t> pend_xz_pool;  // 2 * nw words per pending item: x[0..nw-1], z[0..nw-1]
     std::vector<uint8_t> pend_ke_pool;   // 1 byte per pending item: (e & 7) | ((kappa & 3) << 3)
-    std::map<uint64_t, uint64_t> node_branches_hist;
     std::unordered_map<uint64_t, int64_t> node_intern_head;
     std::vector<int64_t> node_intern_next;
 
@@ -1752,16 +1563,20 @@ struct MbrStore {
         return kOk;
     }
 
-    static inline int16_t clamp_peak_i16(uint32_t pk) noexcept {
-        return static_cast<int16_t>(pk > 32767U ? 32767U : pk);
+    inline int32_t check_meas_entry_caps(const MeasEntry& me) noexcept {
+        if (me.child0 >= 0) {
+            const int32_t rc = check_peak_cap(me.peak0);
+            if (rc != kOk) return rc;
+        }
+        if (me.child1 >= 0) {
+            const int32_t rc = check_peak_cap(me.peak1);
+            if (rc != kOk) return rc;
+        }
+        return kOk;
     }
 
-    inline int32_t check_node_cap(int64_t nid) noexcept {
-        if (max_components == 0U || nid < 0 || static_cast<size_t>(nid) >= nodes.size()) {
-            return kOk;
-        }
-        const MbrNode& nd = nodes[static_cast<size_t>(nid)];
-        return check_peak_cap(std::max(nd.branch_len, static_cast<size_t>(nd.transient_peak)));
+    static inline int16_t clamp_peak_i16(uint32_t pk) noexcept {
+        return static_cast<int16_t>(pk > 32767U ? 32767U : pk);
     }
 
     inline uint64_t state_bytes(const MbrState& s, const std::string& key) const noexcept {
@@ -1778,13 +1593,6 @@ struct MbrStore {
         return sizeof(MbrNode) + sizeof(int64_t)
             + nd.branch_len * sizeof(MbrBranch)
             + nd.pend_len * (2U * nw * sizeof(uint64_t) + sizeof(uint8_t));
-    }
-
-    inline int16_t node_peak_i16(int64_t nid) const noexcept {
-        if (nid < 0 || static_cast<size_t>(nid) >= nodes.size()) return 1;
-        const MbrNode& nd = nodes[static_cast<size_t>(nid)];
-        const size_t pk = std::max(nd.branch_len, static_cast<size_t>(nd.transient_peak));
-        return static_cast<int16_t>(pk > 32767U ? 32767U : pk);
     }
 
     inline std::vector<MbrBranch> copy_node_branches(const MbrNode& nd) const {
@@ -2000,10 +1808,6 @@ struct MbrStore {
         reserve_geometric(branch_pool, branch_pool.size() + nb_sz);
         reserve_geometric(pend_xz_pool, pend_xz_pool.size() + add_pwords);
         reserve_geometric(pend_ke_pool, pend_ke_pool.size() + np_sz);
-        auto hist_it = node_branches_hist.find(static_cast<uint64_t>(nb));
-        if (hist_it == node_branches_hist.end()) {
-            hist_it = node_branches_hist.emplace(static_cast<uint64_t>(nb), 0U).first;
-        }
         const int64_t nid = static_cast<int64_t>(nodes.size());
         std::unordered_map<uint64_t, int64_t>::iterator intern_it = node_intern_head.end();
         int64_t prev_head = -1;
@@ -2030,7 +1834,6 @@ struct MbrStore {
         const uint64_t add_b = node_bytes(nd);
         nodes.push_back(nd);
         node_intern_next.push_back(prev_head);
-        hist_it->second += 1U;
         bytes_estimate += add_b + intern_add_bytes;
         if (intern) {
             intern_it->second = nid;
@@ -2067,9 +1870,6 @@ struct MbrStore {
         const uint64_t nd_bytes = node_bytes(root_nd);
         new_nodes.push_back(root_nd);
 
-        std::map<uint64_t, uint64_t> new_hist;
-        new_hist.emplace(1U, 1U);
-
         std::vector<MbrPending> empty_pend;
         const uint64_t root_shash = hash_node_support(new_branch_pool, empty_pend);
         decltype(node_intern_head) new_node_intern_head;
@@ -2095,7 +1895,6 @@ struct MbrStore {
         branch_pool.swap(new_branch_pool);
         pend_xz_pool.swap(new_pend_xz_pool);
         pend_ke_pool.swap(new_pend_ke_pool);
-        node_branches_hist.swap(new_hist);
         node_intern_head.swap(new_node_intern_head);
         node_intern_next.swap(new_node_intern_next);
         trans.swap(empty_trans);
@@ -2110,37 +1909,14 @@ struct MbrStore {
     }
 
     inline std::string serialize_pauli_key(
-        const uint64_t* x, const uint64_t* z, uint8_t kappa
+        const uint64_t* x, const uint64_t* z, uint8_t kappa, int m = -1
     ) const {
-        std::string out(nw * 16U + 1U, '\0');
+        std::string out(nw * 16U + (m >= 0 ? 2U : 1U), '\0');
         uint8_t* p = reinterpret_cast<uint8_t*>(&out[0]);
-        for (size_t w = 0; w < nw; ++w) {
-            write_u64_le(p, x[w]);
-            p += 8U;
-        }
-        for (size_t w = 0; w < nw; ++w) {
-            write_u64_le(p, z[w]);
-            p += 8U;
-        }
-        *p = static_cast<uint8_t>(kappa & 3U);
-        return out;
-    }
-
-    inline std::string serialize_pauli_m_key(
-        const uint64_t* x, const uint64_t* z, uint8_t kappa, uint8_t m
-    ) const {
-        std::string out(nw * 16U + 2U, '\0');
-        uint8_t* p = reinterpret_cast<uint8_t*>(&out[0]);
-        for (size_t w = 0; w < nw; ++w) {
-            write_u64_le(p, x[w]);
-            p += 8U;
-        }
-        for (size_t w = 0; w < nw; ++w) {
-            write_u64_le(p, z[w]);
-            p += 8U;
-        }
+        for (size_t w = 0; w < nw; ++w, p += 8U) write_u64_le(p, x[w]);
+        for (size_t w = 0; w < nw; ++w, p += 8U) write_u64_le(p, z[w]);
         p[0] = static_cast<uint8_t>(kappa & 3U);
-        p[1] = static_cast<uint8_t>(m & 1U);
+        if (m >= 0) p[1] = static_cast<uint8_t>(m & 1);
         return out;
     }
 
@@ -2194,7 +1970,7 @@ struct MbrStore {
     inline ProjEntry cached_project(
         uint32_t state_id, const uint64_t* x, const uint64_t* z, uint8_t kappa, uint8_t m
     ) {
-        StateStrKey key{state_id, serialize_pauli_m_key(x, z, kappa, m)};
+        StateStrKey key{state_id, serialize_pauli_key(x, z, kappa, static_cast<int>(m))};
         auto it = project_cache.find(key);
         if (it != project_cache.end()) {
             subcache_hits += 1U;
@@ -2214,41 +1990,11 @@ struct MbrStore {
         bytes_estimate += add_bytes;
         return entry;
     }
-
-    inline MbrComplex cached_overlap(uint32_t id_a, uint32_t id_b) {
-        if (id_a == id_b) return {1.0, 0.0};
-        const StateEntry& ea = state_pool[id_a];
-        const StateEntry& eb = state_pool[id_b];
-        // Both states in state_pool are canonical, so equal d & A with distinct h guarantees
-        // disjoint affine cosets without needing cache lookup or generator projection.
-        if (ea.state.d == eb.state.d && ea.state.A == eb.state.A && ea.state.h != eb.state.h) {
-            return {0.0, 0.0};
-        }
-        bool swapped = false;
-        uint32_t lo = id_a;
-        uint32_t hi = id_b;
-        if (eb.key < ea.key) {
-            lo = id_b;
-            hi = id_a;
-            swapped = true;
-        }
-        const uint64_t okey = (static_cast<uint64_t>(lo) << 32U) | static_cast<uint64_t>(hi);
-        auto it = overlap_cache.find(okey);
-        if (it != overlap_cache.end()) {
-            subcache_hits += 1U;
-            return swapped ? cconj(it->second) : it->second;
-        }
-        subcache_misses += 1U;
-        const MbrComplex ov = overlap(state_pool[lo].state, state_pool[hi].state);
-        overlap_cache.emplace(okey, ov);
-        bytes_estimate += 64U + sizeof(MbrComplex);
-        return swapped ? cconj(ov) : ov;
-    }
 };
 
 std::atomic<size_t> g_live_stores{0};
 
-// RAII rollback guard for MbrStore::nodes, pools, node_branches_hist, and bytes_estimate.
+// RAII rollback guard for MbrStore::nodes, pools, intern index, and bytes_estimate.
 // If destroyed before commit(), pops any nodes pushed since construction without throwing.
 struct NodeRollbackGuard {
     MbrStore& st;
@@ -2303,17 +2049,7 @@ struct NodeRollbackGuard {
                 ? (st.bytes_estimate - u.added_bytes) : 0U;
         }
         while (st.nodes.size() > orig_nodes) {
-            const MbrNode& nd = st.nodes.back();
-            const uint64_t nb = static_cast<uint64_t>(nd.branch_len);
-            const uint64_t b = st.node_bytes(nd);
-            auto it = st.node_branches_hist.find(nb);
-            if (it != st.node_branches_hist.end()) {
-                if (it->second <= 1U) {
-                    st.node_branches_hist.erase(it);
-                } else {
-                    it->second -= 1U;
-                }
-            }
+            const uint64_t b = st.node_bytes(st.nodes.back());
             st.bytes_estimate = (st.bytes_estimate >= b) ? (st.bytes_estimate - b) : 0U;
             st.nodes.pop_back();
         }
@@ -2400,6 +2136,58 @@ inline MbrComplex apply_spow(MbrState& s, const MbrPauli& B, uint8_t k) {
                 apply_qturn(s, B.x.data(), B.z.data(), B.kappa)
             );
     }
+}
+
+inline int32_t resolve_one(
+    MbrStore& store,
+    uint32_t state_id,
+    const std::vector<MbrPending>& pend,
+    const std::string& pk,
+    size_t leaf_limit,
+    std::vector<MbrBranch>& out_branches,
+    size_t& out_peak
+);
+
+inline int32_t resolve_one_cached(
+    MbrStore& store,
+    uint32_t state_id,
+    const std::vector<MbrPending>& pend,
+    const std::string& pk,
+    size_t leaf_limit,
+    size_t base_count,
+    MbrComplex scale_w,
+    std::vector<MbrBranch>& acc,
+    size_t& peak
+) {
+    StateStrKey rkey{state_id, pk};
+    auto it = store.resolve_cache.find(rkey);
+    if (it != store.resolve_cache.end()) {
+        store.subcache_hits += 1U;
+        const std::vector<MbrBranch>& sub = it->second;
+        if (leaf_limit > 0U && base_count + sub.size() > leaf_limit) {
+            store.last_budget_branches = base_count + sub.size();
+            return kErrBudget;
+        }
+        for (const MbrBranch& b : sub) acc.push_back({cmul(scale_w, b.w), b.state_id});
+        if (sub.size() > peak) peak = sub.size();
+        return kOk;
+    }
+    store.subcache_misses += 1U;
+    const size_t rem = (leaf_limit == 0U) ? 0U : (leaf_limit - base_count);
+    std::vector<MbrBranch> sub;
+    size_t sub_peak = 0U;
+    const int32_t rc = resolve_one(store, state_id, pend, pk, rem, sub, sub_peak);
+    if (rc != kOk) return rc;
+    if (leaf_limit > 0U && base_count + sub.size() > leaf_limit) {
+        store.last_budget_branches = base_count + sub.size();
+        return kErrBudget;
+    }
+    const uint64_t add_bytes = 64U + rkey.aux.capacity() + sub.capacity() * sizeof(MbrBranch);
+    auto ins = store.resolve_cache.emplace(std::move(rkey), std::move(sub));
+    store.bytes_estimate += add_bytes;
+    for (const MbrBranch& b : ins.first->second) acc.push_back({cmul(scale_w, b.w), b.state_id});
+    if (sub_peak > peak) peak = sub_peak;
+    return kOk;
 }
 
 // Resolve a single canonical stabilizer state against `pend` (preserving input `pend` order).
@@ -2586,40 +2374,10 @@ inline int32_t resolve_one(
             }
             f = cmul(f, canon(qc));
             const uint32_t qc_id = store.intern_canonical(std::move(qc));
-            StateStrKey rkey{qc_id, pk};
-            auto it = store.resolve_cache.find(rkey);
-            if (it != store.resolve_cache.end()) {
-                store.subcache_hits += 1U;
-                const std::vector<MbrBranch>& sub = it->second;
-                if (leaf_limit > 0U && res.size() + sub.size() > leaf_limit) {
-                    store.last_budget_branches = res.size() + sub.size();
-                    return kErrBudget;
-                }
-                for (const MbrBranch& b : sub) {
-                    res.push_back({cmul(f, b.w), b.state_id});
-                }
-                if (sub.size() > peak) peak = sub.size();
-            } else {
-                store.subcache_misses += 1U;
-                const size_t rem = (leaf_limit == 0U) ? 0U : (leaf_limit - res.size());
-                std::vector<MbrBranch> sub;
-                size_t sub_peak = 0U;
-                const int32_t rc = resolve_one(store, qc_id, pend, pk, rem, sub, sub_peak);
-                if (rc != kOk) return rc;
-                if (leaf_limit > 0U && res.size() + sub.size() > leaf_limit) {
-                    store.last_budget_branches = res.size() + sub.size();
-                    return kErrBudget;
-                }
-                const uint64_t add_bytes = 64U + rkey.aux.capacity()
-                    + sub.capacity() * sizeof(MbrBranch);
-                auto ins = store.resolve_cache.emplace(std::move(rkey), std::move(sub));
-                store.bytes_estimate += add_bytes;
-                const std::vector<MbrBranch>& cached_sub = ins.first->second;
-                for (const MbrBranch& b : cached_sub) {
-                    res.push_back({cmul(f, b.w), b.state_id});
-                }
-                if (sub_peak > peak) peak = sub_peak;
-            }
+            const int32_t rc = resolve_one_cached(
+                store, qc_id, pend, pk, leaf_limit, res.size(), f, res, peak
+            );
+            if (rc != kOk) return rc;
         }
         if (res.size() > peak) peak = res.size();
         out_branches = std::move(res);
@@ -2720,35 +2478,10 @@ inline int32_t resolve_branches(
     std::vector<MbrBranch> raw_out;
     size_t peak = in_branches.size();
     for (const MbrBranch& br : in_branches) {
-        StateStrKey rkey{br.state_id, pk};
-        auto it = store.resolve_cache.find(rkey);
-        if (it != store.resolve_cache.end()) {
-            store.subcache_hits += 1U;
-            const std::vector<MbrBranch>& sub = it->second;
-            if (leaf_limit > 0U && sub.size() > leaf_limit) {
-                store.last_budget_branches = sub.size();
-                return kErrBudget;
-            }
-            for (const MbrBranch& sb : sub) {
-                raw_out.push_back({cmul(br.w, sb.w), sb.state_id});
-            }
-            if (sub.size() > peak) peak = sub.size();
-        } else {
-            store.subcache_misses += 1U;
-            std::vector<MbrBranch> sub;
-            size_t sub_peak = 0U;
-            const int32_t rc = resolve_one(store, br.state_id, in_pend, pk, leaf_limit, sub, sub_peak);
-            if (rc != kOk) return rc;
-            const uint64_t add_bytes = 64U + rkey.aux.capacity()
-                + sub.capacity() * sizeof(MbrBranch);
-            auto ins = store.resolve_cache.emplace(std::move(rkey), std::move(sub));
-            store.bytes_estimate += add_bytes;
-            const std::vector<MbrBranch>& cached_sub = ins.first->second;
-            for (const MbrBranch& sb : cached_sub) {
-                raw_out.push_back({cmul(br.w, sb.w), sb.state_id});
-            }
-            if (sub_peak > peak) peak = sub_peak;
-        }
+        const int32_t rc = resolve_one_cached(
+            store, br.state_id, in_pend, pk, leaf_limit, 0U, br.w, raw_out, peak
+        );
+        if (rc != kOk) return rc;
     }
     if (raw_out.size() > peak) peak = raw_out.size();
     const int32_t mrc = merge_and_sort_branches(store, raw_out, out_merged);
@@ -2919,6 +2652,24 @@ inline int32_t branches_norm2(
     return kOk;
 }
 
+inline void write_meas_outputs(
+    const MeasEntry& me, size_t nw,
+    double& out_p0, int64_t* out_child0, int64_t* out_child1,
+    uint8_t* out_meas_type, uint64_t* out_absorb_x, uint64_t* out_absorb_z
+) noexcept {
+    out_p0 = me.p0;
+    *out_child0 = me.child0;
+    *out_child1 = me.child1;
+    *out_meas_type = me.meas_type;
+    if (me.meas_type == kMeasAbsorbed) {
+        std::memcpy(out_absorb_x, me.absorb_x.data(), nw * sizeof(uint64_t));
+        std::memcpy(out_absorb_z, me.absorb_z.data(), nw * sizeof(uint64_t));
+    } else {
+        std::memset(out_absorb_x, 0, nw * sizeof(uint64_t));
+        std::memset(out_absorb_z, 0, nw * sizeof(uint64_t));
+    }
+}
+
 inline int32_t store_meas_or_peek(
     MbrStore& store,
     int64_t node_id,
@@ -2943,8 +2694,7 @@ inline int32_t store_meas_or_peek(
     if (!is_hermitian(mx, mz, mk, nw)) return kErrInvalidArg;
 
     if (is_peek) {
-        PeekKey pkey{node_id, event_id};
-        auto pit = store.peek.find(pkey);
+        auto pit = store.peek.find(PeekKey{node_id, event_id});
         if (pit != store.peek.end()) {
             const int32_t cap_rc = store.check_peak_cap(pit->second.peak);
             if (cap_rc != kOk) return cap_rc;
@@ -2954,44 +2704,21 @@ inline int32_t store_meas_or_peek(
         }
         auto mit = store.meas.find(MeasKey{node_id, event_id});
         if (mit != store.meas.end()) {
-            const MeasEntry& me = mit->second;
-            if (me.child0 >= 0) {
-                const int32_t cap_rc = store.check_peak_cap(me.peak0);
-                if (cap_rc != kOk) return cap_rc;
-            }
-            if (me.child1 >= 0) {
-                const int32_t cap_rc = store.check_peak_cap(me.peak1);
-                if (cap_rc != kOk) return cap_rc;
-            }
+            const int32_t cap_rc = store.check_meas_entry_caps(mit->second);
+            if (cap_rc != kOk) return cap_rc;
             store.transitions_hit[kKindPeek] += 1U;
-            out_p0 = me.p0;
+            out_p0 = mit->second.p0;
             return kOk;
         }
     } else {
-        MeasKey mkey{node_id, event_id};
-        auto mit = store.meas.find(mkey);
+        auto mit = store.meas.find(MeasKey{node_id, event_id});
         if (mit != store.meas.end()) {
-            const MeasEntry& me = mit->second;
-            if (me.child0 >= 0) {
-                const int32_t cap_rc = store.check_peak_cap(me.peak0);
-                if (cap_rc != kOk) return cap_rc;
-            }
-            if (me.child1 >= 0) {
-                const int32_t cap_rc = store.check_peak_cap(me.peak1);
-                if (cap_rc != kOk) return cap_rc;
-            }
+            const int32_t cap_rc = store.check_meas_entry_caps(mit->second);
+            if (cap_rc != kOk) return cap_rc;
             store.transitions_hit[kind] += 1U;
-            out_p0 = me.p0;
-            *out_child0 = me.child0;
-            *out_child1 = me.child1;
-            *out_meas_type = me.meas_type;
-            if (me.meas_type == kMeasAbsorbed) {
-                std::memcpy(out_absorb_x, me.absorb_x.data(), nw * sizeof(uint64_t));
-                std::memcpy(out_absorb_z, me.absorb_z.data(), nw * sizeof(uint64_t));
-            } else {
-                std::memset(out_absorb_x, 0, nw * sizeof(uint64_t));
-                std::memset(out_absorb_z, 0, nw * sizeof(uint64_t));
-            }
+            write_meas_outputs(
+                mit->second, nw, out_p0, out_child0, out_child1, out_meas_type, out_absorb_x, out_absorb_z
+            );
             return kOk;
         }
     }
@@ -3049,17 +2776,14 @@ inline int32_t store_meas_or_peek(
         me.peak0 = all_pos ? def_peak : 1U;
         me.peak1 = all_pos ? 1U : def_peak;
         me.meas_type = kMeasDefinite;
-        store.meas.emplace(MeasKey{node_id, event_id}, std::move(me));
+        auto ins = store.meas.emplace(MeasKey{node_id, event_id}, std::move(me));
         store.meas_definite += 1U;
         store.transitions_new[kind] += 1U;
         store.bytes_estimate += 64U + sizeof(MeasEntry);
         guard.commit();
-        out_p0 = p0;
-        *out_child0 = all_pos ? target_nid : -1;
-        *out_child1 = all_pos ? -1 : target_nid;
-        *out_meas_type = kMeasDefinite;
-        std::memset(out_absorb_x, 0, nw * sizeof(uint64_t));
-        std::memset(out_absorb_z, 0, nw * sizeof(uint64_t));
+        write_meas_outputs(
+            ins.first->second, nw, out_p0, out_child0, out_child1, out_meas_type, out_absorb_x, out_absorb_z
+        );
         return kOk;
     }
 
@@ -3113,12 +2837,9 @@ inline int32_t store_meas_or_peek(
         store.transitions_new[kind] += 1U;
         store.bytes_estimate += add_bytes;
         guard.commit();
-        out_p0 = 0.5;
-        *out_child0 = c0;
-        *out_child1 = c0;
-        *out_meas_type = kMeasAbsorbed;
-        std::memcpy(out_absorb_x, ins.first->second.absorb_x.data(), nw * sizeof(uint64_t));
-        std::memcpy(out_absorb_z, ins.first->second.absorb_z.data(), nw * sizeof(uint64_t));
+        write_meas_outputs(
+            ins.first->second, nw, out_p0, out_child0, out_child1, out_meas_type, out_absorb_x, out_absorb_z
+        );
         return kOk;
     }
 
@@ -3215,17 +2936,14 @@ inline int32_t store_meas_or_peek(
     me.peak0 = has0 ? peak0 : 1U;
     me.peak1 = has1 ? peak1 : 1U;
     me.meas_type = kMeasForked;
-    store.meas.emplace(MeasKey{node_id, event_id}, std::move(me));
+    auto ins = store.meas.emplace(MeasKey{node_id, event_id}, std::move(me));
     store.meas_forked += 1U;
     store.transitions_new[kind] += 1U;
     store.bytes_estimate += 64U + sizeof(MeasEntry);
     guard.commit();
-    out_p0 = p0_out;
-    *out_child0 = c0;
-    *out_child1 = c1;
-    *out_meas_type = kMeasForked;
-    std::memset(out_absorb_x, 0, nw * sizeof(uint64_t));
-    std::memset(out_absorb_z, 0, nw * sizeof(uint64_t));
+    write_meas_outputs(
+        ins.first->second, nw, out_p0, out_child0, out_child1, out_meas_type, out_absorb_x, out_absorb_z
+    );
     return kOk;
 }
 
@@ -3530,40 +3248,6 @@ inline int32_t store_step_qturns_inner(
     return kOk;
 }
 
-// Fast sign-bit extraction for shot `s` against `n_gens` generators (`n_gens <= 30`).
-inline uint32_t shot_sign_bits(
-    const uint64_t* fx_s, const uint64_t* fz_s,
-    size_t n_gens, const uint64_t* gen_x, const uint64_t* gen_z,
-    size_t nw
-) noexcept {
-    uint32_t sb = 0U;
-    if (nw == 1U) {
-        const uint64_t fx0 = fx_s[0];
-        const uint64_t fz0 = fz_s[0];
-        for (size_t g = 0; g < n_gens; ++g) {
-            const uint64_t acc = (fx0 & gen_z[g]) ^ (fz0 & gen_x[g]);
-            sb |= static_cast<uint32_t>(popcount64(acc) & 1) << static_cast<uint32_t>(g);
-        }
-    } else {
-        for (size_t g = 0; g < n_gens; ++g) {
-            sb |= static_cast<uint32_t>(
-                pauli_anti(fx_s, fz_s, &gen_x[g * nw], &gen_z[g * nw], nw)
-            ) << static_cast<uint32_t>(g);
-        }
-    }
-    return sb;
-}
-
-inline uint8_t shot_pauli_anti(
-    const uint64_t* fx_s, const uint64_t* fz_s,
-    const uint64_t* mx, const uint64_t* mz, size_t nw
-) noexcept {
-    if (nw == 1U) {
-        return static_cast<uint8_t>(popcount64((fx_s[0] & mz[0]) ^ (fz_s[0] & mx[0])) & 1);
-    }
-    return pauli_anti(fx_s, fz_s, mx, mz, nw);
-}
-
 inline void xor_frame_words(
     uint64_t* fx_s, uint64_t* fz_s,
     const uint64_t* px, const uint64_t* pz, size_t nw
@@ -3596,139 +3280,57 @@ struct NodeSbKeyHash {
     }
 };
 
-// Stack-resident open-addressed dedup table for (nid, sb) -> result index,
-// spilling to std::unordered_map + heap vector only if > 128 distinct keys.
-template <typename Val>
-struct BatchDedupNodeSb {
-    static constexpr size_t kSlots = 256U;
-    static constexpr size_t kMask = kSlots - 1U;
-    static constexpr size_t kMaxStack = 128U;
-
-    NodeSbKey slot_keys[kSlots];
-    uint16_t slot_idx[kSlots];
-    uint8_t slot_used[kSlots];
-    Val stack_vals[kMaxStack];
-    size_t n_stack = 0U;
-
-    bool spilled = false;
-    std::unordered_map<NodeSbKey, uint32_t, NodeSbKeyHash> heap_map;
-    std::vector<Val> heap_vals;
-
-    BatchDedupNodeSb() noexcept {
-        std::memset(slot_used, 0, sizeof(slot_used));
-    }
-
-    inline size_t count() const noexcept {
-        return spilled ? heap_vals.size() : n_stack;
-    }
-
-    inline const Val& at(uint32_t idx) const noexcept {
-        return spilled ? heap_vals[idx] : stack_vals[idx];
-    }
-
-    inline int32_t find_existing(int64_t nid, uint32_t sb) const noexcept {
-        if (!spilled) {
-            size_t h = static_cast<size_t>(splitmix64(static_cast<uint64_t>(nid)));
-            hash_combine_u64(h, sb);
-            size_t pos = h & kMask;
-            while (slot_used[pos] != 0U) {
-                if (slot_keys[pos].nid == nid && slot_keys[pos].sb == sb) {
-                    return static_cast<int32_t>(slot_idx[pos]);
-                }
-                pos = (pos + 1U) & kMask;
-            }
-            return -1;
-        }
-        auto it = heap_map.find(NodeSbKey{nid, sb});
-        if (it == heap_map.end()) return -1;
-        return static_cast<int32_t>(it->second);
-    }
-
-    inline uint32_t insert_new(int64_t nid, uint32_t sb, const Val& v) {
-        if (!spilled && n_stack < kMaxStack) {
-            const uint16_t idx = static_cast<uint16_t>(n_stack);
-            stack_vals[idx] = v;
-            size_t h = static_cast<size_t>(splitmix64(static_cast<uint64_t>(nid)));
-            hash_combine_u64(h, sb);
-            size_t pos = h & kMask;
-            while (slot_used[pos] != 0U) {
-                pos = (pos + 1U) & kMask;
-            }
-            slot_used[pos] = 1U;
-            slot_keys[pos] = NodeSbKey{nid, sb};
-            slot_idx[pos] = idx;
-            n_stack += 1U;
-            return static_cast<uint32_t>(idx);
-        }
-        if (!spilled) {
-            heap_vals.assign(stack_vals, stack_vals + n_stack);
-            heap_map.reserve(n_stack * 2U + 16U);
-            for (size_t pos = 0; pos < kSlots; ++pos) {
-                if (slot_used[pos] != 0U) {
-                    heap_map.emplace(slot_keys[pos], static_cast<uint32_t>(slot_idx[pos]));
-                }
-            }
-            spilled = true;
-        }
-        const uint32_t idx = static_cast<uint32_t>(heap_vals.size());
-        heap_vals.push_back(v);
-        heap_map.emplace(NodeSbKey{nid, sb}, idx);
-        return idx;
+struct Int64KeyHash {
+    inline size_t operator()(int64_t k) const noexcept {
+        return static_cast<size_t>(splitmix64(static_cast<uint64_t>(k)));
     }
 };
 
-// Stack-resident open-addressed dedup table for node_id -> result index,
-// spilling to std::unordered_map + heap vector only if > 128 distinct nodes.
-template <typename Val>
-struct BatchDedupNode {
+// Stack-resident open-addressed dedup table for Key -> result index,
+// spilling to std::unordered_map + heap vector only if > 128 distinct keys.
+template <typename Key, typename Hash, typename Val>
+struct BatchDedup {
     static constexpr size_t kSlots = 256U;
     static constexpr size_t kMask = kSlots - 1U;
     static constexpr size_t kMaxStack = 128U;
 
-    int64_t slot_keys[kSlots];
+    Key slot_keys[kSlots];
     uint16_t slot_idx[kSlots];
     uint8_t slot_used[kSlots];
     Val stack_vals[kMaxStack];
     size_t n_stack = 0U;
 
     bool spilled = false;
-    std::unordered_map<int64_t, uint32_t> heap_map;
+    std::unordered_map<Key, uint32_t, Hash> heap_map;
     std::vector<Val> heap_vals;
 
-    BatchDedupNode() noexcept {
-        std::memset(slot_used, 0, sizeof(slot_used));
-    }
+    BatchDedup() noexcept { std::memset(slot_used, 0, sizeof(slot_used)); }
 
     inline const Val& at(uint32_t idx) const noexcept {
         return spilled ? heap_vals[idx] : stack_vals[idx];
     }
 
-    inline int32_t find_existing(int64_t nid) const noexcept {
+    inline int32_t find_existing(const Key& k) const noexcept {
         if (!spilled) {
-            size_t pos = static_cast<size_t>(splitmix64(static_cast<uint64_t>(nid))) & kMask;
+            size_t pos = Hash{}(k) & kMask;
             while (slot_used[pos] != 0U) {
-                if (slot_keys[pos] == nid) {
-                    return static_cast<int32_t>(slot_idx[pos]);
-                }
+                if (slot_keys[pos] == k) return static_cast<int32_t>(slot_idx[pos]);
                 pos = (pos + 1U) & kMask;
             }
             return -1;
         }
-        auto it = heap_map.find(nid);
-        if (it == heap_map.end()) return -1;
-        return static_cast<int32_t>(it->second);
+        auto it = heap_map.find(k);
+        return (it == heap_map.end()) ? -1 : static_cast<int32_t>(it->second);
     }
 
-    inline uint32_t insert_new(int64_t nid, const Val& v) {
+    inline uint32_t insert_new(const Key& k, const Val& v) {
         if (!spilled && n_stack < kMaxStack) {
             const uint16_t idx = static_cast<uint16_t>(n_stack);
             stack_vals[idx] = v;
-            size_t pos = static_cast<size_t>(splitmix64(static_cast<uint64_t>(nid))) & kMask;
-            while (slot_used[pos] != 0U) {
-                pos = (pos + 1U) & kMask;
-            }
+            size_t pos = Hash{}(k) & kMask;
+            while (slot_used[pos] != 0U) pos = (pos + 1U) & kMask;
             slot_used[pos] = 1U;
-            slot_keys[pos] = nid;
+            slot_keys[pos] = k;
             slot_idx[pos] = idx;
             n_stack += 1U;
             return static_cast<uint32_t>(idx);
@@ -3745,7 +3347,7 @@ struct BatchDedupNode {
         }
         const uint32_t idx = static_cast<uint32_t>(heap_vals.size());
         heap_vals.push_back(v);
-        heap_map.emplace(nid, idx);
+        heap_map.emplace(k, idx);
         return idx;
     }
 };
@@ -3832,36 +3434,24 @@ inline bool tail_clear_and_pauli_anti(
     return true;
 }
 
-// Per-shot local index buffer: stack uint16_t[4096] for B <= 4096 and <= 65535 keys,
-// transparently promoting to std::vector<uint32_t> if B > 4096 or idx > 65535.
+// Per-shot local index buffer: stack uint16_t[4096] for B <= 4096 (at most B <= 4096 distinct keys),
+// heap uint32_t vector for B > 4096.
 struct BatchShotIdx {
     static constexpr size_t kStackCap = 4096U;
     uint16_t stack_buf[kStackCap];
     std::vector<uint32_t> heap_buf;
-    size_t n_shots = 0U;
     bool use_heap = false;
 
     inline void init(size_t batch_size) {
-        n_shots = batch_size;
         if (batch_size > kStackCap) {
             heap_buf.resize(batch_size, 0U);
             use_heap = true;
         }
     }
 
-    inline void set(size_t s, uint32_t val) {
-        if (!use_heap) {
-            if (val <= 0xFFFFU) {
-                stack_buf[s] = static_cast<uint16_t>(val);
-                return;
-            }
-            heap_buf.resize(n_shots, 0U);
-            for (size_t i = 0; i < s; ++i) {
-                heap_buf[i] = static_cast<uint32_t>(stack_buf[i]);
-            }
-            use_heap = true;
-        }
-        heap_buf[s] = val;
+    inline void set(size_t s, uint32_t val) noexcept {
+        if (use_heap) heap_buf[s] = val;
+        else stack_buf[s] = static_cast<uint16_t>(val);
     }
 
     inline uint32_t get(size_t s) const noexcept {
@@ -3885,6 +3475,17 @@ struct BatchMeasResolved {
     const uint64_t* absorb_z = nullptr;
 };
 
+inline void fill_meas_resolved(const MeasEntry& me, BatchMeasResolved& out) noexcept {
+    out.p0 = me.p0;
+    out.child0 = me.child0;
+    out.child1 = me.child1;
+    out.pk0 = MbrStore::clamp_peak_i16(me.peak0);
+    out.pk1 = MbrStore::clamp_peak_i16(me.peak1);
+    out.meas_type = me.meas_type;
+    out.absorb_x = (me.meas_type == kMeasAbsorbed) ? me.absorb_x.data() : nullptr;
+    out.absorb_z = (me.meas_type == kMeasAbsorbed) ? me.absorb_z.data() : nullptr;
+}
+
 // Look up or compute MeasEntry and return pointers into the stable store.meas entry
 // plus eagerly captured pk0/pk1 (NEVER caching const MbrNode* across push_node!).
 inline int32_t store_meas_resolved(
@@ -3898,24 +3499,10 @@ inline int32_t store_meas_resolved(
     const MeasKey mkey{node_id, event_id};
     auto mit = store.meas.find(mkey);
     if (mit != store.meas.end()) {
-        const MeasEntry& me = mit->second;
-        if (me.child0 >= 0) {
-            const int32_t cap_rc = store.check_peak_cap(me.peak0);
-            if (cap_rc != kOk) return cap_rc;
-        }
-        if (me.child1 >= 0) {
-            const int32_t cap_rc = store.check_peak_cap(me.peak1);
-            if (cap_rc != kOk) return cap_rc;
-        }
+        const int32_t cap_rc = store.check_meas_entry_caps(mit->second);
+        if (cap_rc != kOk) return cap_rc;
         store.transitions_hit[kind] += 1U;
-        out.p0 = me.p0;
-        out.child0 = me.child0;
-        out.child1 = me.child1;
-        out.pk0 = MbrStore::clamp_peak_i16(me.peak0);
-        out.pk1 = MbrStore::clamp_peak_i16(me.peak1);
-        out.meas_type = me.meas_type;
-        out.absorb_x = (me.meas_type == kMeasAbsorbed) ? me.absorb_x.data() : nullptr;
-        out.absorb_z = (me.meas_type == kMeasAbsorbed) ? me.absorb_z.data() : nullptr;
+        fill_meas_resolved(mit->second, out);
         return kOk;
     }
 
@@ -3934,16 +3521,148 @@ inline int32_t store_meas_resolved(
 
     auto mit2 = store.meas.find(mkey);
     if (mit2 == store.meas.end()) return kErrInvalidArg;
-    const MeasEntry& me = mit2->second;
-    out.p0 = me.p0;
-    out.child0 = me.child0;
-    out.child1 = me.child1;
-    out.pk0 = MbrStore::clamp_peak_i16(me.peak0);
-    out.pk1 = MbrStore::clamp_peak_i16(me.peak1);
-    out.meas_type = me.meas_type;
-    out.absorb_x = (me.meas_type == kMeasAbsorbed) ? me.absorb_x.data() : nullptr;
-    out.absorb_z = (me.meas_type == kMeasAbsorbed) ? me.absorb_z.data() : nullptr;
+    fill_meas_resolved(mit2->second, out);
     return kOk;
+}
+
+inline int32_t validate_batch_pauli(
+    const MbrStore& st, size_t batch_size,
+    const uint64_t* mx, const uint64_t* mz, uint8_t mkappa, uint8_t& out_mk
+) noexcept {
+    size_t dummy = 0U;
+    if (!mul_within(batch_size, st.nw, kMaxElems, dummy)) return kErrInvalidArg;
+    if (!tail_clear(mx, st.n_qubits, st.nw) || !tail_clear(mz, st.n_qubits, st.nw)) {
+        return kErrInvalidArg;
+    }
+    out_mk = static_cast<uint8_t>(mkappa & 3U);
+    return is_hermitian(mx, mz, out_mk, st.nw) ? kOk : kErrInvalidArg;
+}
+
+inline int32_t batch_snap_nodes_sign_bits(
+    const MbrStore& st, size_t batch_size, const uint8_t* sel_mask,
+    size_t n_gens, const uint64_t* gen_x, const uint64_t* gen_z,
+    const uint64_t* fx, const uint64_t* fz, const int64_t* nodes,
+    BatchSnap<uint8_t>& act_snap, BatchSnap<int64_t>& nid_snap,
+    BatchSnap<uint32_t>& sb_snap, size_t& out_first_active
+) {
+    const size_t n_nodes_init = st.nodes.size();
+    const size_t n = st.n_qubits;
+    const size_t nw = st.nw;
+    if (sel_mask != nullptr) act_snap.init(batch_size);
+    nid_snap.init(batch_size);
+    sb_snap.init(batch_size);
+    size_t first_active = batch_size;
+    for (size_t s = 0; s < batch_size; ++s) {
+        if (sel_mask != nullptr) {
+            const uint8_t act = (sel_mask[s] != 0U) ? 1U : 0U;
+            act_snap[s] = act;
+            if (act == 0U) continue;
+        }
+        const int64_t nid = nodes[s];
+        if (nid < 0 || static_cast<size_t>(nid) >= n_nodes_init) return kErrInvalidArg;
+        uint32_t sb = 0U;
+        if (!tail_clear_and_sign_bits(&fx[s * nw], &fz[s * nw], n, nw, n_gens, gen_x, gen_z, sb)) {
+            return kErrInvalidArg;
+        }
+        nid_snap[s] = nid;
+        sb_snap[s] = sb;
+        if (first_active == batch_size) first_active = s;
+    }
+    out_first_active = first_active;
+    return kOk;
+}
+
+inline int32_t lookup_trans_hit(
+    MbrStore& st, const TransKey& tkey, bool& out_hit, BatchChildPeak& out
+) noexcept {
+    auto tit = st.trans.find(tkey);
+    if (tit == st.trans.end()) {
+        out_hit = false;
+        return kOk;
+    }
+    const int32_t cap_rc = st.check_peak_cap(tit->second.peak);
+    if (cap_rc != kOk) return cap_rc;
+    st.transitions_hit[tkey.kind] += 1U;
+    out.cid = tit->second.child;
+    out.peak = MbrStore::clamp_peak_i16(tit->second.peak);
+    out_hit = true;
+    return kOk;
+}
+
+// Pass 1 across a batch: hot0 fast path + stack-resident dedup on divergence.
+template <
+    typename Key, typename Hash, typename Val,
+    typename ActiveFn, typename KeyFn, typename ResolveFn
+>
+inline int32_t batch_dedup_walk(
+    size_t batch_size, size_t first_active,
+    ActiveFn&& is_active, KeyFn&& key_of, ResolveFn&& resolve_fn,
+    Val& out_res0, bool& out_all_same,
+    BatchDedup<Key, Hash, Val>& dedup, BatchShotIdx& shot_idx
+) {
+    const Key k0 = key_of(first_active);
+    const int32_t rc0 = resolve_fn(k0, out_res0);
+    if (rc0 != kOk) return rc0;
+
+    bool all_same = true;
+    for (size_t s = first_active + 1U; s < batch_size; ++s) {
+        if (!is_active(s)) continue;
+        const Key k = key_of(s);
+        if (all_same) {
+            if (k == k0) continue;
+            all_same = false;
+            dedup.insert_new(k0, out_res0);
+            shot_idx.init(batch_size);
+            for (size_t t = first_active; t < s; ++t) {
+                if (is_active(t)) shot_idx.set(t, 0U);
+            }
+        }
+        int32_t loc = dedup.find_existing(k);
+        if (loc < 0) {
+            Val rv{};
+            const int32_t rrc = resolve_fn(k, rv);
+            if (rrc != kOk) return rrc;
+            loc = static_cast<int32_t>(dedup.insert_new(k, rv));
+        }
+        shot_idx.set(s, static_cast<uint32_t>(loc));
+    }
+    out_all_same = all_same;
+    return kOk;
+}
+
+inline void batch_commit_node_peak(
+    size_t batch_size, size_t first_active, const uint8_t* sel_mask,
+    const BatchSnap<uint8_t>& act_snap, bool all_same, const BatchChildPeak& res0,
+    const BatchDedup<NodeSbKey, NodeSbKeyHash, BatchChildPeak>& dedup,
+    const BatchShotIdx& shot_idx, int64_t* nodes, int16_t* peaks
+) noexcept {
+    if (all_same) {
+        if (sel_mask == nullptr) {
+            for (size_t s = 0; s < batch_size; ++s) {
+                nodes[s] = res0.cid;
+                if (peaks[s] < res0.peak) peaks[s] = res0.peak;
+            }
+        } else {
+            for (size_t s = first_active; s < batch_size; ++s) {
+                if (act_snap[s] == 0U) continue;
+                nodes[s] = res0.cid;
+                if (peaks[s] < res0.peak) peaks[s] = res0.peak;
+            }
+        }
+    } else if (sel_mask == nullptr) {
+        for (size_t s = 0; s < batch_size; ++s) {
+            const BatchChildPeak& rv = dedup.at(shot_idx.get(s));
+            nodes[s] = rv.cid;
+            if (peaks[s] < rv.peak) peaks[s] = rv.peak;
+        }
+    } else {
+        for (size_t s = first_active; s < batch_size; ++s) {
+            if (act_snap[s] == 0U) continue;
+            const BatchChildPeak& rv = dedup.at(shot_idx.get(s));
+            nodes[s] = rv.cid;
+            if (peaks[s] < rv.peak) peaks[s] = rv.peak;
+        }
+    }
 }
 
 }  // namespace mbr
@@ -3951,7 +3670,7 @@ inline int32_t store_meas_resolved(
 
 extern "C" {
 
-int32_t mbr_abi_v1(void) {
+int32_t mbr_abi_v2(void) {
     return 1;
 }
 
@@ -3959,78 +3678,8 @@ size_t mbr_live_states(void) {
     return mbr::g_live_states.load(std::memory_order_relaxed);
 }
 
-int32_t mbr_state_create_zero(size_t n_qubits, void** out_handle) {
-    try {
-        if (out_handle == nullptr || n_qubits == 0U || n_qubits > mbr::kMaxQubits) {
-            return mbr::kErrInvalidArg;
-        }
-        const size_t nw = mbr::n_words_for_qubits(n_qubits);
-        if (nw > kMaxElems) return mbr::kErrInvalidArg;
-        mbr::MbrState* st = new mbr::MbrState(mbr::make_zero(n_qubits));
-        mbr::g_live_states.fetch_add(1U, std::memory_order_relaxed);
-        *out_handle = st;
-        return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-int32_t mbr_state_from_arrays(
-    size_t n_qubits, size_t d,
-    const uint64_t* h, const uint64_t* A, const uint8_t* ell,
-    const uint8_t* Gamma, const int32_t* piv, void** out_handle
-) {
-    try {
-        if (out_handle == nullptr || n_qubits == 0U || n_qubits > mbr::kMaxQubits
-            || d > n_qubits || h == nullptr) {
-            return mbr::kErrInvalidArg;
-        }
-        const size_t nw = mbr::n_words_for_qubits(n_qubits);
-        size_t a_elems = 0U, g_elems = 0U;
-        if (nw > kMaxElems || !mul_within(d, nw, kMaxElems, a_elems)
-            || !mul_within(d, d, kMaxElems, g_elems)) {
-            return mbr::kErrInvalidArg;
-        }
-        if (d > 0U && (A == nullptr || ell == nullptr || Gamma == nullptr || piv == nullptr)) {
-            return mbr::kErrInvalidArg;
-        }
-        mbr::MbrState st;
-        st.n_qubits = n_qubits;
-        st.nw = nw;
-        st.d = d;
-        st.h.assign(h, h + nw);
-        if (d > 0U) {
-            st.A.assign(A, A + a_elems);
-            st.ell.assign(ell, ell + d);
-            st.Gamma.assign(Gamma, Gamma + g_elems);
-            st.piv.assign(piv, piv + d);
-        }
-        if (!mbr::validate_state(st)) return mbr::kErrInvalidArg;
-        mbr::MbrState* heap = new mbr::MbrState(std::move(st));
-        mbr::g_live_states.fetch_add(1U, std::memory_order_relaxed);
-        *out_handle = heap;
-        return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-int32_t mbr_state_copy(const void* handle, void** out_handle) {
-    try {
-        if (handle == nullptr || out_handle == nullptr) return mbr::kErrInvalidArg;
-        mbr::MbrState* copy = new mbr::MbrState(*mbr::state_of(handle));
-        mbr::g_live_states.fetch_add(1U, std::memory_order_relaxed);
-        *out_handle = copy;
-        return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
+size_t mbr_live_stores(void) {
+    return mbr::g_live_stores.load(std::memory_order_relaxed);
 }
 
 void mbr_state_destroy(void* handle) {
@@ -4041,7 +3690,7 @@ void mbr_state_destroy(void* handle) {
 }
 
 int32_t mbr_state_header(const void* handle, size_t* out_n, size_t* out_d, size_t* out_nw) {
-    try {
+    return mbr::mbr_catch_rc([&]() -> int32_t {
         if (handle == nullptr || out_n == nullptr || out_d == nullptr || out_nw == nullptr) {
             return mbr::kErrInvalidArg;
         }
@@ -4050,18 +3699,14 @@ int32_t mbr_state_header(const void* handle, size_t* out_n, size_t* out_d, size_
         *out_d = st->d;
         *out_nw = st->nw;
         return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
+    });
 }
 
 int32_t mbr_state_export_arrays(
     const void* handle,
     uint64_t* out_h, uint64_t* out_A, uint8_t* out_ell, uint8_t* out_Gamma, int32_t* out_piv
 ) {
-    try {
+    return mbr::mbr_catch_rc([&]() -> int32_t {
         if (handle == nullptr || out_h == nullptr) return mbr::kErrInvalidArg;
         const mbr::MbrState* st = mbr::state_of(handle);
         if (st->d > 0U && (out_A == nullptr || out_ell == nullptr
@@ -4076,389 +3721,11 @@ int32_t mbr_state_export_arrays(
             std::memcpy(out_piv, st->piv.data(), st->d * sizeof(int32_t));
         }
         return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-int32_t mbr_state_pauli(
-    void* handle, const uint64_t* x, const uint64_t* z, uint8_t kappa, double* out_scalar_ri
-) {
-    try {
-        if (handle == nullptr || x == nullptr || z == nullptr || out_scalar_ri == nullptr) {
-            return mbr::kErrInvalidArg;
-        }
-        mbr::MbrState* st = mbr::state_of(handle);
-        if (!mbr::tail_clear(x, st->n_qubits, st->nw) || !mbr::tail_clear(z, st->n_qubits, st->nw)) {
-            return mbr::kErrInvalidArg;
-        }
-        const mbr::MbrComplex f = mbr::apply_pauli(*st, x, z, kappa);
-        out_scalar_ri[0] = f.re;
-        out_scalar_ri[1] = f.im;
-        return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-int32_t mbr_state_qturn(
-    void* handle, const uint64_t* x, const uint64_t* z, uint8_t kappa, double* out_scalar_ri
-) {
-    try {
-        if (handle == nullptr || x == nullptr || z == nullptr || out_scalar_ri == nullptr) {
-            return mbr::kErrInvalidArg;
-        }
-        mbr::MbrState* st = mbr::state_of(handle);
-        if (!mbr::tail_clear(x, st->n_qubits, st->nw) || !mbr::tail_clear(z, st->n_qubits, st->nw)) {
-            return mbr::kErrInvalidArg;
-        }
-        if (!mbr::is_hermitian(x, z, kappa, st->nw)) return mbr::kErrInvalidArg;
-        mbr::MbrState tmp = *st;
-        const mbr::MbrComplex f = mbr::apply_qturn(tmp, x, z, kappa);
-        *st = std::move(tmp);
-        out_scalar_ri[0] = f.re;
-        out_scalar_ri[1] = f.im;
-        return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-int32_t mbr_state_zproject(
-    void* handle, const uint64_t* z, uint8_t sigma, uint8_t m, double* out_scalar_ri
-) {
-    try {
-        if (handle == nullptr || z == nullptr || out_scalar_ri == nullptr
-            || sigma > 1U || m > 1U) {
-            return mbr::kErrInvalidArg;
-        }
-        mbr::MbrState* st = mbr::state_of(handle);
-        if (!mbr::tail_clear(z, st->n_qubits, st->nw)) return mbr::kErrInvalidArg;
-        mbr::MbrState tmp = *st;
-        const mbr::MbrComplex f = mbr::apply_zproject(tmp, z, sigma, m);
-        if (f.re != 0.0 || f.im != 0.0) {
-            *st = std::move(tmp);
-        }
-        out_scalar_ri[0] = f.re;
-        out_scalar_ri[1] = f.im;
-        return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-int32_t mbr_state_project(
-    void* handle, const uint64_t* x, const uint64_t* z, uint8_t kappa, uint8_t m,
-    double* out_scalar_ri
-) {
-    try {
-        if (handle == nullptr || x == nullptr || z == nullptr || out_scalar_ri == nullptr
-            || m > 1U) {
-            return mbr::kErrInvalidArg;
-        }
-        mbr::MbrState* st = mbr::state_of(handle);
-        if (!mbr::tail_clear(x, st->n_qubits, st->nw) || !mbr::tail_clear(z, st->n_qubits, st->nw)) {
-            return mbr::kErrInvalidArg;
-        }
-        if (!mbr::is_hermitian(x, z, kappa, st->nw)) return mbr::kErrInvalidArg;
-        mbr::MbrState tmp = *st;
-        const mbr::MbrComplex f = mbr::apply_project(tmp, x, z, kappa, m);
-        if (f.re != 0.0 || f.im != 0.0) {
-            *st = std::move(tmp);
-        }
-        out_scalar_ri[0] = f.re;
-        out_scalar_ri[1] = f.im;
-        return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-int32_t mbr_state_definite(
-    const void* handle, const uint64_t* x, const uint64_t* z, uint8_t kappa, int32_t* out_ev
-) {
-    try {
-        if (handle == nullptr || x == nullptr || z == nullptr || out_ev == nullptr) {
-            return mbr::kErrInvalidArg;
-        }
-        const mbr::MbrState* st = mbr::state_of(handle);
-        if (!mbr::tail_clear(x, st->n_qubits, st->nw) || !mbr::tail_clear(z, st->n_qubits, st->nw)) {
-            return mbr::kErrInvalidArg;
-        }
-        if (!mbr::is_hermitian(x, z, kappa, st->nw)) return mbr::kErrInvalidArg;
-        *out_ev = static_cast<int32_t>(mbr::definite(*st, x, z, kappa));
-        return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-int32_t mbr_state_generators(
-    const void* handle, uint64_t* out_x, uint64_t* out_z, uint8_t* out_kappa
-) {
-    try {
-        if (handle == nullptr || out_x == nullptr || out_z == nullptr || out_kappa == nullptr) {
-            return mbr::kErrInvalidArg;
-        }
-        const mbr::MbrState* st = mbr::state_of(handle);
-        size_t total_words = 0U;
-        if (!mul_within(st->n_qubits, st->nw, kMaxElems, total_words)) {
-            return mbr::kErrInvalidArg;
-        }
-        std::vector<uint64_t> gx, gz;
-        std::vector<uint8_t> gk;
-        mbr::generators(*st, gx, gz, gk);
-        std::memcpy(out_x, gx.data(), total_words * sizeof(uint64_t));
-        std::memcpy(out_z, gz.data(), total_words * sizeof(uint64_t));
-        std::memcpy(out_kappa, gk.data(), st->n_qubits * sizeof(uint8_t));
-        return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-int32_t mbr_state_canon(void* handle, double* out_scalar_ri) {
-    try {
-        if (handle == nullptr || out_scalar_ri == nullptr) return mbr::kErrInvalidArg;
-        mbr::MbrState* st = mbr::state_of(handle);
-        mbr::MbrState tmp = *st;
-        const mbr::MbrComplex f = mbr::canon(tmp);
-        *st = std::move(tmp);
-        out_scalar_ri[0] = f.re;
-        out_scalar_ri[1] = f.im;
-        return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-int32_t mbr_state_canonical_key_size(const void* handle, size_t* out_nbytes) {
-    try {
-        if (handle == nullptr || out_nbytes == nullptr) return mbr::kErrInvalidArg;
-        const mbr::MbrState* st = mbr::state_of(handle);
-        *out_nbytes = mbr::canonical_key_size(st->n_qubits, st->d);
-        return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-int32_t mbr_state_canonical_key(
-    const void* handle, uint8_t* out_buf, size_t buf_len, size_t* out_nbytes
-) {
-    try {
-        if (handle == nullptr || out_nbytes == nullptr) return mbr::kErrInvalidArg;
-        const mbr::MbrState* st = mbr::state_of(handle);
-        const size_t needed = mbr::canonical_key_size(st->n_qubits, st->d);
-        *out_nbytes = needed;
-        if (out_buf == nullptr || buf_len < needed) return mbr::kErrInvalidArg;
-        if (mbr::is_canonical(*st)) {
-            mbr::serialize_canonical_unchecked(*st, out_buf);
-        } else {
-            mbr::MbrState tmp = *st;
-            mbr::canon_phase4(tmp);
-            mbr::serialize_canonical_unchecked(tmp, out_buf);
-        }
-        return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-int32_t mbr_state_from_canonical_key(
-    const uint8_t* buf, size_t buf_len, void** out_handle
-) {
-    try {
-        if (buf == nullptr || out_handle == nullptr) return mbr::kErrInvalidArg;
-        mbr::MbrState st;
-        if (!mbr::deserialize_canonical(buf, buf_len, st)) return mbr::kErrInvalidArg;
-        mbr::MbrState* heap = new mbr::MbrState(std::move(st));
-        mbr::g_live_states.fetch_add(1U, std::memory_order_relaxed);
-        *out_handle = heap;
-        return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-int32_t mbr_state_overlap(const void* a, const void* b, double* out_overlap_ri) {
-    try {
-        if (a == nullptr || b == nullptr || out_overlap_ri == nullptr) {
-            return mbr::kErrInvalidArg;
-        }
-        const mbr::MbrState* sa = mbr::state_of(a);
-        const mbr::MbrState* sb = mbr::state_of(b);
-        if (sa->n_qubits != sb->n_qubits) return mbr::kErrInvalidArg;
-        const mbr::MbrComplex ov = mbr::overlap(*sa, *sb);
-        out_overlap_ri[0] = ov.re;
-        out_overlap_ri[1] = ov.im;
-        return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-int32_t mbr_state_same_phase(
-    const void* a, const void* b, int32_t* out_equal, double* out_ratio_ri
-) {
-    try {
-        if (a == nullptr || b == nullptr || out_equal == nullptr || out_ratio_ri == nullptr) {
-            return mbr::kErrInvalidArg;
-        }
-        const mbr::MbrState* sa = mbr::state_of(a);
-        const mbr::MbrState* sb = mbr::state_of(b);
-        if (sa->n_qubits != sb->n_qubits) return mbr::kErrInvalidArg;
-        mbr::MbrComplex ratio{0.0, 0.0};
-        const bool eq = mbr::same_phase(*sa, *sb, ratio);
-        *out_equal = eq ? 1 : 0;
-        out_ratio_ri[0] = ratio.re;
-        out_ratio_ri[1] = ratio.im;
-        return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-int32_t mbr_state_to_dense(
-    const void* handle, int32_t big_endian, double* out_psi_ri, size_t out_complex_len
-) {
-    try {
-        if (handle == nullptr || out_psi_ri == nullptr
-            || (big_endian != 0 && big_endian != 1)) {
-            return mbr::kErrInvalidArg;
-        }
-        const mbr::MbrState* st = mbr::state_of(handle);
-        if (st->n_qubits > mbr::kMaxDenseQubits) return mbr::kErrInvalidArg;
-        const size_t expected = size_t(1) << st->n_qubits;
-        if (out_complex_len != expected) return mbr::kErrInvalidArg;
-        if (!mbr::to_dense(*st, big_endian != 0, out_psi_ri)) return mbr::kErrInvalidArg;
-        return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// WP3 C ABI: is_clifford, choose_split, MbrStore trie, transitions & counters
-// ---------------------------------------------------------------------------
-
-int32_t mbr_is_clifford(
-    const uint64_t* parities, size_t n_parities, size_t n_words_per_parity,
-    int32_t* out_is_clifford
-) {
-    try {
-        if (out_is_clifford == nullptr || n_words_per_parity == 0U
-            || n_words_per_parity > kMaxElems) {
-            return mbr::kErrInvalidArg;
-        }
-        if (n_parities == 0U) {
-            *out_is_clifford = 1;
-            return mbr::kOk;
-        }
-        if (parities == nullptr) return mbr::kErrInvalidArg;
-        size_t total_words = 0U;
-        if (!mul_within(n_parities, n_words_per_parity, kMaxElems, total_words)) {
-            return mbr::kErrInvalidArg;
-        }
-        std::vector<mbr::ParityVec> O;
-        O.reserve(n_parities);
-        for (size_t i = 0; i < n_parities; ++i) {
-            mbr::ParityVec p = mbr::parity_from_words(
-                &parities[i * n_words_per_parity], n_words_per_parity
-            );
-            if (p.is_zero()) return mbr::kErrInvalidArg;
-            O.push_back(std::move(p));
-        }
-        std::sort(O.begin(), O.end());
-        O.erase(std::unique(O.begin(), O.end()), O.end());
-        *out_is_clifford = mbr::is_clifford_sorted(O) ? 1 : 0;
-        return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-int32_t mbr_choose_split(
-    const uint64_t* parities, size_t n_parities, size_t n_words_per_parity,
-    uint32_t max_depth, uint64_t* out_lam_words, int32_t* out_depth
-) {
-    try {
-        if (parities == nullptr || n_parities == 0U || n_words_per_parity == 0U
-            || n_words_per_parity > kMaxElems || max_depth > mbr::kMaxChooseSplitDepth
-            || out_lam_words == nullptr || out_depth == nullptr) {
-            return mbr::kErrInvalidArg;
-        }
-        size_t total_words = 0U;
-        if (!mul_within(n_parities, n_words_per_parity, kMaxElems, total_words)) {
-            return mbr::kErrInvalidArg;
-        }
-        std::vector<mbr::ParityVec> O;
-        O.reserve(n_parities);
-        for (size_t i = 0; i < n_parities; ++i) {
-            mbr::ParityVec p = mbr::parity_from_words(
-                &parities[i * n_words_per_parity], n_words_per_parity
-            );
-            if (p.is_zero()) return mbr::kErrInvalidArg;
-            O.push_back(std::move(p));
-        }
-        std::sort(O.begin(), O.end());
-        O.erase(std::unique(O.begin(), O.end()), O.end());
-        if (mbr::is_clifford_sorted(O)) {
-            std::memset(out_lam_words, 0, n_words_per_parity * sizeof(uint64_t));
-            *out_depth = 0;
-            return mbr::kOk;
-        }
-        const mbr::SplitEntry sp = mbr::choose_split_sorted(
-            O, max_depth, nullptr, nullptr, nullptr, nullptr
-        );
-        for (size_t w = 0; w < n_words_per_parity; ++w) {
-            out_lam_words[w] = sp.lam.word(w);
-        }
-        *out_depth = sp.depth;
-        return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-size_t mbr_live_stores(void) {
-    return mbr::g_live_stores.load(std::memory_order_relaxed);
+    });
 }
 
 int32_t mbr_store_create(size_t n_qubits, size_t max_components, void** out_store) {
-    try {
+    return mbr::mbr_catch_rc([&]() -> int32_t {
         if (out_store == nullptr || n_qubits == 0U || n_qubits > mbr::kMaxQubits) {
             return mbr::kErrInvalidArg;
         }
@@ -4477,11 +3744,7 @@ int32_t mbr_store_create(size_t n_qubits, size_t max_components, void** out_stor
         mbr::g_live_stores.fetch_add(1U, std::memory_order_relaxed);
         *out_store = st;
         return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
+    });
 }
 
 void mbr_store_destroy(void* store) {
@@ -4492,31 +3755,25 @@ void mbr_store_destroy(void* store) {
 }
 
 int32_t mbr_store_clear(void* store) {
-    try {
+    return mbr::mbr_catch_rc([&]() -> int32_t {
         if (store == nullptr) return mbr::kErrInvalidArg;
         mbr::MbrStore* st = mbr::store_of(store);
         st->seed_root();
         st->store_clears += 1U;
         return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
+    });
 }
 
 int32_t mbr_store_set_max_components(void* store, size_t max_components) {
-    try {
+    return mbr::mbr_catch_rc([&]() -> int32_t {
         if (store == nullptr) return mbr::kErrInvalidArg;
         mbr::store_of(store)->max_components = max_components;
         return mbr::kOk;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
+    });
 }
 
 int32_t mbr_store_set_work_limit(void* store, uint64_t work_limit) {
-    try {
+    return mbr::mbr_catch_rc([&]() -> int32_t {
         if (store == nullptr) return mbr::kErrInvalidArg;
         mbr::MbrStore* st = mbr::store_of(store);
         if (work_limit == 0U) {
@@ -4528,15 +3785,13 @@ int32_t mbr_store_set_work_limit(void* store, uint64_t work_limit) {
                 : (st->work_count + work_limit);
         }
         return mbr::kOk;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
+    });
 }
 
 int32_t mbr_store_work_info(
     const void* store, uint64_t* out_work_count, size_t* out_last_budget_branches
 ) {
-    try {
+    return mbr::mbr_catch_rc([&]() -> int32_t {
         if (store == nullptr || out_work_count == nullptr || out_last_budget_branches == nullptr) {
             return mbr::kErrInvalidArg;
         }
@@ -4544,26 +3799,22 @@ int32_t mbr_store_work_info(
         *out_work_count = st->work_count;
         *out_last_budget_branches = st->last_budget_branches;
         return mbr::kOk;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
+    });
 }
 
 int32_t mbr_store_node_count(const void* store, size_t* out_count) {
-    try {
+    return mbr::mbr_catch_rc([&]() -> int32_t {
         if (store == nullptr || out_count == nullptr) return mbr::kErrInvalidArg;
         *out_count = mbr::store_of(store)->nodes.size();
         return mbr::kOk;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
+    });
 }
 
 int32_t mbr_store_node_info(
     const void* store, int64_t node_id,
     size_t* out_n_branches, size_t* out_n_pend, uint32_t* out_transient_peak
 ) {
-    try {
+    return mbr::mbr_catch_rc([&]() -> int32_t {
         if (store == nullptr || out_n_branches == nullptr || out_n_pend == nullptr
             || out_transient_peak == nullptr) {
             return mbr::kErrInvalidArg;
@@ -4577,16 +3828,14 @@ int32_t mbr_store_node_info(
         *out_n_pend = nd.pend_len;
         *out_transient_peak = nd.transient_peak;
         return mbr::kOk;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
+    });
 }
 
 int32_t mbr_store_node_branch(
     const void* store, int64_t node_id, size_t branch_idx,
     double* out_w_ri, void** out_state_handle
 ) {
-    try {
+    return mbr::mbr_catch_rc([&]() -> int32_t {
         if (store == nullptr || out_w_ri == nullptr || out_state_handle == nullptr) {
             return mbr::kErrInvalidArg;
         }
@@ -4603,18 +3852,14 @@ int32_t mbr_store_node_branch(
         out_w_ri[1] = br.w.im;
         *out_state_handle = copy;
         return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
+    });
 }
 
 int32_t mbr_store_node_pending(
     const void* store, int64_t node_id,
     uint64_t* out_x, uint64_t* out_z, uint8_t* out_kappa, uint8_t* out_e
 ) {
-    try {
+    return mbr::mbr_catch_rc([&]() -> int32_t {
         if (store == nullptr) return mbr::kErrInvalidArg;
         const mbr::MbrStore* st = mbr::store_of(store);
         if (node_id < 0 || static_cast<size_t>(node_id) >= st->nodes.size()) {
@@ -4639,16 +3884,14 @@ int32_t mbr_store_node_pending(
             out_e[i] = static_cast<uint8_t>(ke & 7U);
         }
         return mbr::kOk;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
+    });
 }
 
 int32_t mbr_store_node_dense(
     const void* store, int64_t node_id, int32_t big_endian,
     double* out_psi_ri, size_t out_complex_len
 ) {
-    try {
+    return mbr::mbr_catch_rc([&]() -> int32_t {
         if (store == nullptr || out_psi_ri == nullptr
             || (big_endian != 0 && big_endian != 1)) {
             return mbr::kErrInvalidArg;
@@ -4698,11 +3941,10 @@ int32_t mbr_store_node_dense(
                 const uint8_t sgn_base = static_cast<uint8_t>((p_kappa >> 1U) & 1U);
                 for (uint32_t y = 0; y < static_cast<uint32_t>(dim); ++y) {
                     const uint8_t par = static_cast<uint8_t>(
-                        (sgn_base ^ static_cast<uint8_t>(__builtin_popcount(pz & y) & 1)) & 1U
+                        (sgn_base ^ static_cast<uint8_t>(popcount64(static_cast<uint64_t>(pz & y)) & 1)) & 1U
                     );
                     if (par != 0U) {
-                        const mbr::MbrComplex v{out_psi_ri[2U * y], out_psi_ri[2U * y + 1U]};
-                        const mbr::MbrComplex nv = mbr::cmul(we, v);
+                        const mbr::MbrComplex nv = mbr::cmul(we, {out_psi_ri[2U * y], out_psi_ri[2U * y + 1U]});
                         out_psi_ri[2U * y] = nv.re;
                         out_psi_ri[2U * y + 1U] = nv.im;
                     }
@@ -4716,18 +3958,16 @@ int32_t mbr_store_node_dense(
                     const mbr::MbrComplex c0{out_psi_ri[2U * y], out_psi_ri[2U * y + 1U]};
                     const mbr::MbrComplex c1{out_psi_ri[2U * y2], out_psi_ri[2U * y2 + 1U]};
                     const uint8_t p0 = static_cast<uint8_t>(
-                        (p_kappa + (static_cast<uint8_t>(__builtin_popcount(pz & y) & 1) << 1U)) & 3U
+                        (p_kappa + (static_cast<uint8_t>(popcount64(static_cast<uint64_t>(pz & y)) & 1) << 1U)) & 3U
                     );
                     const uint8_t p1 = static_cast<uint8_t>(
-                        (p_kappa + (static_cast<uint8_t>(__builtin_popcount(pz & y2) & 1) << 1U)) & 3U
+                        (p_kappa + (static_cast<uint8_t>(popcount64(static_cast<uint64_t>(pz & y2)) & 1) << 1U)) & 3U
                     );
-                    const mbr::MbrComplex s0 = mbr::i_pow(p0);
-                    const mbr::MbrComplex s1 = mbr::i_pow(p1);
                     const mbr::MbrComplex n0 = mbr::cadd(
-                        mbr::cmul(a, c0), mbr::cmul(b, mbr::cmul(s1, c1))
+                        mbr::cmul(a, c0), mbr::cmul(b, mbr::cmul(mbr::i_pow(p1), c1))
                     );
                     const mbr::MbrComplex n1 = mbr::cadd(
-                        mbr::cmul(a, c1), mbr::cmul(b, mbr::cmul(s0, c0))
+                        mbr::cmul(a, c1), mbr::cmul(b, mbr::cmul(mbr::i_pow(p0), c0))
                     );
                     out_psi_ri[2U * y] = n0.re;
                     out_psi_ri[2U * y + 1U] = n0.im;
@@ -4737,242 +3977,11 @@ int32_t mbr_store_node_dense(
             }
         }
         return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-int32_t mbr_store_node_from_branches(
-    void* store,
-    size_t n_branches, const double* w_ri, const void* const* state_handles,
-    size_t n_pend, const uint64_t* pend_x, const uint64_t* pend_z,
-    const uint8_t* pend_kappa, const uint8_t* pend_e,
-    int64_t* out_node_id
-) {
-    try {
-        if (store == nullptr || out_node_id == nullptr || n_branches == 0U
-            || w_ri == nullptr || state_handles == nullptr) {
-            return mbr::kErrInvalidArg;
-        }
-        mbr::MbrStore* st = mbr::store_of(store);
-        const size_t n = st->n_qubits;
-        const size_t nw = st->nw;
-        size_t total_w = 0U;
-        if (!mul_within(n_branches, size_t(2), kMaxElems, total_w)) {
-            return mbr::kErrInvalidArg;
-        }
-
-        std::vector<mbr::MbrPending> norm_pend;
-        uint8_t ph = 0U;
-        const int32_t prc = mbr::normalize_commuting_turns(
-            n, nw, n_pend, pend_x, pend_z, pend_kappa, pend_e, norm_pend, ph
-        );
-        if (prc != mbr::kOk) return prc;
-
-        std::vector<mbr::MbrPending> pend;
-        mbr::accumulate_pending_inplace(pend, norm_pend, nw);
-
-        for (size_t i = 0; i < n_branches; ++i) {
-            if (state_handles[i] == nullptr) return mbr::kErrInvalidArg;
-            const mbr::MbrState* s = mbr::state_of(state_handles[i]);
-            if (s->n_qubits != n) return mbr::kErrInvalidArg;
-            if (!mbr::cfinite({w_ri[2U * i], w_ri[2U * i + 1U]})) return mbr::kErrInvalidArg;
-        }
-
-        const mbr::MbrComplex ph_c = mbr::omega_pow(ph);
-        std::vector<mbr::MbrBranch> raw;
-        raw.reserve(n_branches);
-        for (size_t i = 0; i < n_branches; ++i) {
-            mbr::MbrState sc = *mbr::state_of(state_handles[i]);
-            const mbr::MbrComplex fc = mbr::canon(sc);
-            const mbr::MbrComplex w = mbr::cmul(
-                mbr::cmul({w_ri[2U * i], w_ri[2U * i + 1U]}, fc), ph_c
-            );
-            const uint32_t sid = st->intern_canonical(std::move(sc));
-            raw.push_back({w, sid});
-        }
-
-        std::vector<mbr::MbrBranch> merged;
-        const int32_t mrc = mbr::merge_and_sort_branches(*st, raw, merged);
-        if (mrc != mbr::kOk) return mrc;
-        if (merged.empty()) return mbr::kErrInvalidArg;
-        if (st->max_components > 0U && merged.size() > st->max_components) {
-            st->last_budget_branches = merged.size();
-            return mbr::kErrBudget;
-        }
-        const uint32_t peak = static_cast<uint32_t>(merged.size());
-        mbr::NodeRollbackGuard guard(*st);
-        const int64_t nid = guard.push_node(merged, pend, peak, false);
-        guard.commit();
-        *out_node_id = nid;
-        return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-int32_t mbr_store_resolve_node(void* store, int64_t node_id, int64_t* out_node_id) {
-    try {
-        if (store == nullptr || out_node_id == nullptr) return mbr::kErrInvalidArg;
-        mbr::MbrStore* st = mbr::store_of(store);
-        if (node_id < 0 || static_cast<size_t>(node_id) >= st->nodes.size()) {
-            return mbr::kErrInvalidArg;
-        }
-        const mbr::MbrNode& nd = st->nodes[static_cast<size_t>(node_id)];
-        if (nd.pend_len == 0U) {
-            *out_node_id = node_id;
-            return mbr::kOk;
-        }
-        std::vector<mbr::MbrBranch> in_b = st->copy_node_branches(nd);
-        std::vector<mbr::MbrPending> in_p = st->copy_node_pend(nd);
-        std::vector<mbr::MbrBranch> resolved;
-        uint32_t peak = 0U;
-        const int32_t rc = mbr::resolve_branches(*st, in_b, in_p, resolved, peak);
-        if (rc != mbr::kOk) return rc;
-        mbr::NodeRollbackGuard guard(*st);
-        const int64_t nid = guard.push_node(resolved, {}, peak, false);
-        guard.commit();
-        *out_node_id = nid;
-        return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-int32_t mbr_store_step_rotations(
-    void* store, int64_t node_id, uint64_t event_id, uint8_t kind, uint32_t sign_bits,
-    size_t n_axes, const uint64_t* ax_x, const uint64_t* ax_z,
-    const uint8_t* ax_kappa, const uint8_t* ax_e,
-    int64_t* out_child
-) {
-    try {
-        if (store == nullptr || out_child == nullptr) return mbr::kErrInvalidArg;
-        if (kind != mbr::kKindT && kind != mbr::kKindCcz) return mbr::kErrInvalidArg;
-        mbr::MbrStore* st = mbr::store_of(store);
-        if (node_id < 0 || static_cast<size_t>(node_id) >= st->nodes.size()) {
-            return mbr::kErrInvalidArg;
-        }
-        const int32_t vrc = mbr::validate_commuting_turns(
-            st->n_qubits, st->nw, n_axes, ax_x, ax_z, ax_kappa, ax_e
-        );
-        if (vrc != mbr::kOk) return vrc;
-        int64_t cid = 0;
-        uint32_t cpk = 1U;
-        const int32_t rc = mbr::store_step_rotations_inner(
-            *st, node_id, event_id, kind, sign_bits, n_axes, ax_x, ax_z, ax_kappa, ax_e, cid, cpk
-        );
-        if (rc == mbr::kOk) *out_child = cid;
-        return rc;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-int32_t mbr_store_step_qturns(
-    void* store, int64_t node_id, uint64_t event_id, uint8_t kind, uint32_t sign_bits,
-    size_t n_qturns, const uint64_t* qt_x, const uint64_t* qt_z, const uint8_t* qt_kappa,
-    int64_t* out_child
-) {
-    try {
-        if (store == nullptr || out_child == nullptr) return mbr::kErrInvalidArg;
-        if (kind != mbr::kKindSkip && kind != mbr::kKindCfault) return mbr::kErrInvalidArg;
-        mbr::MbrStore* st = mbr::store_of(store);
-        if (node_id < 0 || static_cast<size_t>(node_id) >= st->nodes.size()) {
-            return mbr::kErrInvalidArg;
-        }
-
-        const size_t n = st->n_qubits;
-        const size_t nw = st->nw;
-        if (n_qturns > 0U && (qt_x == nullptr || qt_z == nullptr || qt_kappa == nullptr)) {
-            return mbr::kErrInvalidArg;
-        }
-        size_t total_qwords = 0U;
-        if (!mul_within(n_qturns, nw, kMaxElems, total_qwords)) {
-            return mbr::kErrInvalidArg;
-        }
-        for (size_t q = 0; q < n_qturns; ++q) {
-            const uint64_t* qx = &qt_x[q * nw];
-            const uint64_t* qz = &qt_z[q * nw];
-            const uint8_t qk = static_cast<uint8_t>(qt_kappa[q] & 3U);
-            if (!mbr::tail_clear(qx, n, nw) || !mbr::tail_clear(qz, n, nw)) {
-                return mbr::kErrInvalidArg;
-            }
-            if (!mbr::is_hermitian(qx, qz, qk, nw)) return mbr::kErrInvalidArg;
-        }
-        int64_t cid = 0;
-        uint32_t cpk = 1U;
-        const int32_t rc = mbr::store_step_qturns_inner(
-            *st, node_id, event_id, kind, sign_bits, n_qturns, qt_x, qt_z, qt_kappa, cid, cpk
-        );
-        if (rc == mbr::kOk) *out_child = cid;
-        return rc;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-int32_t mbr_store_step_meas(
-    void* store, int64_t node_id, uint64_t event_id, uint8_t kind,
-    const uint64_t* mx, const uint64_t* mz, uint8_t mkappa,
-    double* out_p0, int64_t* out_child0, int64_t* out_child1,
-    uint8_t* out_meas_type, uint64_t* out_absorb_x, uint64_t* out_absorb_z
-) {
-    try {
-        if (store == nullptr || out_p0 == nullptr || out_child0 == nullptr
-            || out_child1 == nullptr || out_meas_type == nullptr
-            || out_absorb_x == nullptr || out_absorb_z == nullptr) {
-            return mbr::kErrInvalidArg;
-        }
-        if (kind != mbr::kKindMeas && kind != mbr::kKindPost && kind != mbr::kKindUreset) {
-            return mbr::kErrInvalidArg;
-        }
-        double p0 = 0.0;
-        const int32_t rc = mbr::store_meas_or_peek(
-            *mbr::store_of(store), node_id, event_id, kind, false,
-            mx, mz, mkappa, p0, out_child0, out_child1, out_meas_type, out_absorb_x, out_absorb_z
-        );
-        if (rc == mbr::kOk) *out_p0 = p0;
-        return rc;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-int32_t mbr_store_step_peek(
-    void* store, int64_t node_id, uint64_t event_id,
-    const uint64_t* mx, const uint64_t* mz, uint8_t mkappa,
-    double* out_p0
-) {
-    try {
-        if (store == nullptr || out_p0 == nullptr) return mbr::kErrInvalidArg;
-        double p0 = 0.0;
-        const int32_t rc = mbr::store_meas_or_peek(
-            *mbr::store_of(store), node_id, event_id, mbr::kKindPeek, true,
-            mx, mz, mkappa, p0, nullptr, nullptr, nullptr, nullptr, nullptr
-        );
-        if (rc == mbr::kOk) *out_p0 = p0;
-        return rc;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
+    });
 }
 
 int32_t mbr_store_counters(const void* store, uint64_t* out_counters_26) {
-    try {
+    return mbr::mbr_catch_rc([&]() -> int32_t {
         if (store == nullptr || out_counters_26 == nullptr) return mbr::kErrInvalidArg;
         const mbr::MbrStore* st = mbr::store_of(store);
         out_counters_26[0] = static_cast<uint64_t>(st->nodes.size());
@@ -4990,37 +3999,11 @@ int32_t mbr_store_counters(const void* store, uint64_t* out_counters_26) {
         out_counters_26[24] = st->meas_absorbed;
         out_counters_26[25] = st->meas_forked;
         return mbr::kOk;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
-}
-
-int32_t mbr_store_branches_hist(
-    const void* store, uint64_t* out_keys, uint64_t* out_counts, size_t cap, size_t* out_len
-) {
-    try {
-        if (store == nullptr || out_len == nullptr) return mbr::kErrInvalidArg;
-        const mbr::MbrStore* st = mbr::store_of(store);
-        const size_t n_entries = st->node_branches_hist.size();
-        *out_len = n_entries;
-        if (cap == 0U) return mbr::kOk;
-        if (out_keys == nullptr || out_counts == nullptr || cap < n_entries) {
-            return mbr::kErrInvalidArg;
-        }
-        size_t idx = 0U;
-        for (const auto& kv : st->node_branches_hist) {
-            out_keys[idx] = kv.first;
-            out_counts[idx] = kv.second;
-            ++idx;
-        }
-        return mbr::kOk;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
+    });
 }
 
 // ---------------------------------------------------------------------------
-// WP6 C ABI: Vectorized batch-walk primitives (41 -> 46 symbols)
+// Production vectorized batch-walk primitives
 // ---------------------------------------------------------------------------
 
 int32_t mbr_batch_step_rotations(
@@ -5032,14 +4015,13 @@ int32_t mbr_batch_step_rotations(
     const uint64_t* fx, const uint64_t* fz,
     int64_t* nodes, int16_t* peaks
 ) {
-    try {
-        if (store == nullptr) return mbr::kErrInvalidArg;
-        if (kind != mbr::kKindT && kind != mbr::kKindCcz) return mbr::kErrInvalidArg;
-        if (n_gens > 30U) return mbr::kErrInvalidArg;
+    return mbr::mbr_catch_rc([&]() -> int32_t {
+        if (store == nullptr || (kind != mbr::kKindT && kind != mbr::kKindCcz) || n_gens > 30U) {
+            return mbr::kErrInvalidArg;
+        }
         mbr::MbrStore* st = mbr::store_of(store);
         const size_t n = st->n_qubits;
         const size_t nw = st->nw;
-
         size_t dummy = 0U;
         if (!mul_within(n_gens, nw, kMaxElems, dummy)
             || !mul_within(n_axes, nw, kMaxElems, dummy)
@@ -5058,150 +4040,62 @@ int32_t mbr_batch_step_rotations(
             n, nw, n_axes, base_x, base_z, base_kappa, ax_e
         );
         if (vrc != mbr::kOk) return vrc;
-
         if (batch_size == 0U) return mbr::kOk;
         if (fx == nullptr || fz == nullptr || nodes == nullptr || peaks == nullptr) {
             return mbr::kErrInvalidArg;
         }
 
-        const size_t n_nodes_init = st->nodes.size();
         mbr::BatchSnap<uint8_t> act_snap;
         mbr::BatchSnap<int64_t> nid_snap;
         mbr::BatchSnap<uint32_t> sb_snap;
-        if (sel_mask != nullptr) act_snap.init(batch_size);
-        nid_snap.init(batch_size);
-        sb_snap.init(batch_size);
-
         size_t first_active = batch_size;
-        for (size_t s = 0; s < batch_size; ++s) {
-            if (sel_mask != nullptr) {
-                const uint8_t act = (sel_mask[s] != 0U) ? 1U : 0U;
-                act_snap[s] = act;
-                if (act == 0U) continue;
-            }
-            const int64_t nid = nodes[s];
-            if (nid < 0 || static_cast<size_t>(nid) >= n_nodes_init) {
-                return mbr::kErrInvalidArg;
-            }
-            uint32_t sb = 0U;
-            if (!mbr::tail_clear_and_sign_bits(
-                &fx[s * nw], &fz[s * nw], n, nw, n_gens, gen_x, gen_z, sb
-            )) {
-                return mbr::kErrInvalidArg;
-            }
-            nid_snap[s] = nid;
-            sb_snap[s] = sb;
-            if (first_active == batch_size) first_active = s;
-        }
-        if (first_active == batch_size) return mbr::kOk;
+        const int32_t src = mbr::batch_snap_nodes_sign_bits(
+            *st, batch_size, sel_mask, n_gens, gen_x, gen_z, fx, fz, nodes,
+            act_snap, nid_snap, sb_snap, first_active
+        );
+        if (src != mbr::kOk || first_active == batch_size) return src;
 
-        auto resolve_pair = [&](int64_t nid, uint32_t sb, mbr::BatchChildPeak& out) -> int32_t {
-            const mbr::TransKey tkey{nid, event_id, sb, kind};
-            auto tit = st->trans.find(tkey);
-            if (tit != st->trans.end()) {
-                const int32_t cap_rc = st->check_peak_cap(tit->second.peak);
-                if (cap_rc != mbr::kOk) return cap_rc;
-                st->transitions_hit[kind] += 1U;
-                out.cid = tit->second.child;
-                out.peak = mbr::MbrStore::clamp_peak_i16(tit->second.peak);
-                return mbr::kOk;
-            }
+        auto resolve_pair = [&](const mbr::NodeSbKey& k, mbr::BatchChildPeak& out) -> int32_t {
+            bool hit = false;
+            const int32_t hrc = mbr::lookup_trans_hit(
+                *st, mbr::TransKey{k.nid, event_id, k.sb, kind}, hit, out
+            );
+            if (hrc != mbr::kOk || hit) return hrc;
             uint8_t fk_stack[32];
             std::vector<uint8_t> fk_heap;
-            uint8_t* fk = fk_stack;
-            if (n_axes > 32U) {
-                fk_heap.resize(n_axes);
-                fk = fk_heap.data();
-            }
+            uint8_t* fk = (n_axes > 32U) ? (fk_heap.resize(n_axes), fk_heap.data()) : fk_stack;
             for (size_t i = 0; i < n_axes; ++i) {
                 const uint8_t flip = static_cast<uint8_t>(
-                    (popcount64(static_cast<uint64_t>(sb & flip_masks[i])) & 1) << 1U
+                    (popcount64(static_cast<uint64_t>(k.sb & flip_masks[i])) & 1) << 1U
                 );
                 fk[i] = static_cast<uint8_t>((base_kappa[i] + flip) & 3U);
             }
             int64_t cid = 0;
             uint32_t cpk = 1U;
             const int32_t rc = mbr::store_step_rotations_inner(
-                *st, nid, event_id, kind, sb, n_axes, base_x, base_z, fk, ax_e, cid, cpk
+                *st, k.nid, event_id, kind, k.sb, n_axes, base_x, base_z, fk, ax_e, cid, cpk
             );
             if (rc != mbr::kOk) return rc;
-            out.cid = cid;
-            out.peak = mbr::MbrStore::clamp_peak_i16(cpk);
+            out = {cid, mbr::MbrStore::clamp_peak_i16(cpk)};
             return mbr::kOk;
         };
 
-        // Pass 1: hot0 fast path + stack-resident dedup on divergence.
-        const int64_t nid0 = nid_snap[first_active];
-        const uint32_t sb0 = sb_snap[first_active];
         mbr::BatchChildPeak res0;
-        const int32_t rc0 = resolve_pair(nid0, sb0, res0);
-        if (rc0 != mbr::kOk) return rc0;
-
         bool all_same = true;
-        mbr::BatchDedupNodeSb<mbr::BatchChildPeak> dedup;
+        mbr::BatchDedup<mbr::NodeSbKey, mbr::NodeSbKeyHash, mbr::BatchChildPeak> dedup;
         mbr::BatchShotIdx shot_idx;
-
-        for (size_t s = first_active + 1U; s < batch_size; ++s) {
-            if (sel_mask != nullptr && act_snap[s] == 0U) continue;
-            const int64_t nid = nid_snap[s];
-            const uint32_t sb = sb_snap[s];
-            if (all_same) {
-                if (nid == nid0 && sb == sb0) continue;
-                all_same = false;
-                dedup.insert_new(nid0, sb0, res0);
-                shot_idx.init(batch_size);
-                for (size_t t = first_active; t < s; ++t) {
-                    if (sel_mask == nullptr || act_snap[t] != 0U) {
-                        shot_idx.set(t, 0U);
-                    }
-                }
-            }
-            int32_t loc = dedup.find_existing(nid, sb);
-            if (loc < 0) {
-                mbr::BatchChildPeak rv;
-                const int32_t rrc = resolve_pair(nid, sb, rv);
-                if (rrc != mbr::kOk) return rrc;
-                loc = static_cast<int32_t>(dedup.insert_new(nid, sb, rv));
-            }
-            shot_idx.set(s, static_cast<uint32_t>(loc));
-        }
-
-        // Pass 2 (noexcept): commit caller arrays (driven strictly by local snapshot).
-        if (all_same) {
-            if (sel_mask == nullptr) {
-                for (size_t s = 0; s < batch_size; ++s) {
-                    nodes[s] = res0.cid;
-                    if (peaks[s] < res0.peak) peaks[s] = res0.peak;
-                }
-            } else {
-                for (size_t s = first_active; s < batch_size; ++s) {
-                    if (act_snap[s] == 0U) continue;
-                    nodes[s] = res0.cid;
-                    if (peaks[s] < res0.peak) peaks[s] = res0.peak;
-                }
-            }
-        } else {
-            if (sel_mask == nullptr) {
-                for (size_t s = 0; s < batch_size; ++s) {
-                    const mbr::BatchChildPeak& rv = dedup.at(shot_idx.get(s));
-                    nodes[s] = rv.cid;
-                    if (peaks[s] < rv.peak) peaks[s] = rv.peak;
-                }
-            } else {
-                for (size_t s = first_active; s < batch_size; ++s) {
-                    if (act_snap[s] == 0U) continue;
-                    const mbr::BatchChildPeak& rv = dedup.at(shot_idx.get(s));
-                    nodes[s] = rv.cid;
-                    if (peaks[s] < rv.peak) peaks[s] = rv.peak;
-                }
-            }
-        }
+        const int32_t wrc = mbr::batch_dedup_walk(
+            batch_size, first_active,
+            [&](size_t s) { return sel_mask == nullptr || act_snap[s] != 0U; },
+            [&](size_t s) { return mbr::NodeSbKey{nid_snap[s], sb_snap[s]}; },
+            resolve_pair, res0, all_same, dedup, shot_idx
+        );
+        if (wrc != mbr::kOk) return wrc;
+        mbr::batch_commit_node_peak(
+            batch_size, first_active, sel_mask, act_snap, all_same, res0, dedup, shot_idx, nodes, peaks
+        );
         return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
+    });
 }
 
 int32_t mbr_batch_step_qturns(
@@ -5212,14 +4106,14 @@ int32_t mbr_batch_step_qturns(
     const uint64_t* fx, const uint64_t* fz,
     int64_t* nodes, int16_t* peaks
 ) {
-    try {
-        if (store == nullptr) return mbr::kErrInvalidArg;
-        if (kind != mbr::kKindSkip && kind != mbr::kKindCfault) return mbr::kErrInvalidArg;
-        if (n_qturns > 30U) return mbr::kErrInvalidArg;
+    return mbr::mbr_catch_rc([&]() -> int32_t {
+        if (store == nullptr || (kind != mbr::kKindSkip && kind != mbr::kKindCfault)
+            || n_qturns > 30U) {
+            return mbr::kErrInvalidArg;
+        }
         mbr::MbrStore* st = mbr::store_of(store);
         const size_t n = st->n_qubits;
         const size_t nw = st->nw;
-
         size_t dummy = 0U;
         if (!mul_within(n_qturns, nw, kMaxElems, dummy)
             || !mul_within(batch_size, nw, kMaxElems, dummy)) {
@@ -5233,146 +4127,64 @@ int32_t mbr_batch_step_qturns(
             const uint64_t* qx = &base_x[q * nw];
             const uint64_t* qz = &base_z[q * nw];
             const uint8_t qk = static_cast<uint8_t>(base_kappa[q] & 3U);
-            if (!mbr::tail_clear(qx, n, nw) || !mbr::tail_clear(qz, n, nw)) {
+            if (!mbr::tail_clear(qx, n, nw) || !mbr::tail_clear(qz, n, nw)
+                || !mbr::is_hermitian(qx, qz, qk, nw)) {
                 return mbr::kErrInvalidArg;
             }
-            if (!mbr::is_hermitian(qx, qz, qk, nw)) return mbr::kErrInvalidArg;
             bk_snap[q] = qk;
         }
-
         if (batch_size == 0U) return mbr::kOk;
         if (fx == nullptr || fz == nullptr || nodes == nullptr || peaks == nullptr) {
             return mbr::kErrInvalidArg;
         }
 
-        const size_t n_nodes_init = st->nodes.size();
         mbr::BatchSnap<uint8_t> act_snap;
         mbr::BatchSnap<int64_t> nid_snap;
         mbr::BatchSnap<uint32_t> sb_snap;
-        if (sel_mask != nullptr) act_snap.init(batch_size);
-        nid_snap.init(batch_size);
-        sb_snap.init(batch_size);
-
         size_t first_active = batch_size;
-        for (size_t s = 0; s < batch_size; ++s) {
-            if (sel_mask != nullptr) {
-                const uint8_t act = (sel_mask[s] != 0U) ? 1U : 0U;
-                act_snap[s] = act;
-                if (act == 0U) continue;
-            }
-            const int64_t nid = nodes[s];
-            if (nid < 0 || static_cast<size_t>(nid) >= n_nodes_init) {
-                return mbr::kErrInvalidArg;
-            }
-            uint32_t sb = 0U;
-            if (!mbr::tail_clear_and_sign_bits(
-                &fx[s * nw], &fz[s * nw], n, nw, n_qturns, base_x, base_z, sb
-            )) {
-                return mbr::kErrInvalidArg;
-            }
-            nid_snap[s] = nid;
-            sb_snap[s] = sb;
-            if (first_active == batch_size) first_active = s;
-        }
-        if (first_active == batch_size) return mbr::kOk;
+        const int32_t src = mbr::batch_snap_nodes_sign_bits(
+            *st, batch_size, sel_mask, n_qturns, base_x, base_z, fx, fz, nodes,
+            act_snap, nid_snap, sb_snap, first_active
+        );
+        if (src != mbr::kOk || first_active == batch_size) return src;
 
-        auto resolve_pair = [&](int64_t nid, uint32_t sb, mbr::BatchChildPeak& out) -> int32_t {
-            const mbr::TransKey tkey{nid, event_id, sb, kind};
-            auto tit = st->trans.find(tkey);
-            if (tit != st->trans.end()) {
-                const int32_t cap_rc = st->check_peak_cap(tit->second.peak);
-                if (cap_rc != mbr::kOk) return cap_rc;
-                st->transitions_hit[kind] += 1U;
-                out.cid = tit->second.child;
-                out.peak = mbr::MbrStore::clamp_peak_i16(tit->second.peak);
-                return mbr::kOk;
-            }
+        auto resolve_pair = [&](const mbr::NodeSbKey& k, mbr::BatchChildPeak& out) -> int32_t {
+            bool hit = false;
+            const int32_t hrc = mbr::lookup_trans_hit(
+                *st, mbr::TransKey{k.nid, event_id, k.sb, kind}, hit, out
+            );
+            if (hrc != mbr::kOk || hit) return hrc;
             uint8_t fk[32];
             for (size_t j = 0; j < n_qturns; ++j) {
-                const uint8_t flip = static_cast<uint8_t>(((sb >> j) & 1U) << 1U);
+                const uint8_t flip = static_cast<uint8_t>(((k.sb >> j) & 1U) << 1U);
                 fk[j] = static_cast<uint8_t>((bk_snap[j] + flip) & 3U);
             }
             int64_t cid = 0;
             uint32_t cpk = 1U;
             const int32_t rc = mbr::store_step_qturns_inner(
-                *st, nid, event_id, kind, sb, n_qturns, base_x, base_z, fk, cid, cpk
+                *st, k.nid, event_id, kind, k.sb, n_qturns, base_x, base_z, fk, cid, cpk
             );
             if (rc != mbr::kOk) return rc;
-            out.cid = cid;
-            out.peak = mbr::MbrStore::clamp_peak_i16(cpk);
+            out = {cid, mbr::MbrStore::clamp_peak_i16(cpk)};
             return mbr::kOk;
         };
 
-        const int64_t nid0 = nid_snap[first_active];
-        const uint32_t sb0 = sb_snap[first_active];
         mbr::BatchChildPeak res0;
-        const int32_t rc0 = resolve_pair(nid0, sb0, res0);
-        if (rc0 != mbr::kOk) return rc0;
-
         bool all_same = true;
-        mbr::BatchDedupNodeSb<mbr::BatchChildPeak> dedup;
+        mbr::BatchDedup<mbr::NodeSbKey, mbr::NodeSbKeyHash, mbr::BatchChildPeak> dedup;
         mbr::BatchShotIdx shot_idx;
-
-        for (size_t s = first_active + 1U; s < batch_size; ++s) {
-            if (sel_mask != nullptr && act_snap[s] == 0U) continue;
-            const int64_t nid = nid_snap[s];
-            const uint32_t sb = sb_snap[s];
-            if (all_same) {
-                if (nid == nid0 && sb == sb0) continue;
-                all_same = false;
-                dedup.insert_new(nid0, sb0, res0);
-                shot_idx.init(batch_size);
-                for (size_t t = first_active; t < s; ++t) {
-                    if (sel_mask == nullptr || act_snap[t] != 0U) {
-                        shot_idx.set(t, 0U);
-                    }
-                }
-            }
-            int32_t loc = dedup.find_existing(nid, sb);
-            if (loc < 0) {
-                mbr::BatchChildPeak rv;
-                const int32_t rrc = resolve_pair(nid, sb, rv);
-                if (rrc != mbr::kOk) return rrc;
-                loc = static_cast<int32_t>(dedup.insert_new(nid, sb, rv));
-            }
-            shot_idx.set(s, static_cast<uint32_t>(loc));
-        }
-
-        if (all_same) {
-            if (sel_mask == nullptr) {
-                for (size_t s = 0; s < batch_size; ++s) {
-                    nodes[s] = res0.cid;
-                    if (peaks[s] < res0.peak) peaks[s] = res0.peak;
-                }
-            } else {
-                for (size_t s = first_active; s < batch_size; ++s) {
-                    if (act_snap[s] == 0U) continue;
-                    nodes[s] = res0.cid;
-                    if (peaks[s] < res0.peak) peaks[s] = res0.peak;
-                }
-            }
-        } else {
-            if (sel_mask == nullptr) {
-                for (size_t s = 0; s < batch_size; ++s) {
-                    const mbr::BatchChildPeak& rv = dedup.at(shot_idx.get(s));
-                    nodes[s] = rv.cid;
-                    if (peaks[s] < rv.peak) peaks[s] = rv.peak;
-                }
-            } else {
-                for (size_t s = first_active; s < batch_size; ++s) {
-                    if (act_snap[s] == 0U) continue;
-                    const mbr::BatchChildPeak& rv = dedup.at(shot_idx.get(s));
-                    nodes[s] = rv.cid;
-                    if (peaks[s] < rv.peak) peaks[s] = rv.peak;
-                }
-            }
-        }
+        const int32_t wrc = mbr::batch_dedup_walk(
+            batch_size, first_active,
+            [&](size_t s) { return sel_mask == nullptr || act_snap[s] != 0U; },
+            [&](size_t s) { return mbr::NodeSbKey{nid_snap[s], sb_snap[s]}; },
+            resolve_pair, res0, all_same, dedup, shot_idx
+        );
+        if (wrc != mbr::kOk) return wrc;
+        mbr::batch_commit_node_peak(
+            batch_size, first_active, sel_mask, act_snap, all_same, res0, dedup, shot_idx, nodes, peaks
+        );
         return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
+    });
 }
 
 int32_t mbr_batch_step_meas(
@@ -5386,34 +4198,28 @@ int32_t mbr_batch_step_meas(
     int64_t* nodes, int16_t* peaks, double* log_mass,
     uint8_t* out_true_m, double* out_p_chosen
 ) {
-    try {
-        if (store == nullptr || mx == nullptr || mz == nullptr) return mbr::kErrInvalidArg;
-        if (kind != mbr::kKindMeas && kind != mbr::kKindUreset) return mbr::kErrInvalidArg;
-        if (update_log_mass > 1U) return mbr::kErrInvalidArg;
-        if ((kick_x == nullptr) != (kick_z == nullptr)) return mbr::kErrInvalidArg;
-
+    return mbr::mbr_catch_rc([&]() -> int32_t {
+        if (store == nullptr || mx == nullptr || mz == nullptr
+            || (kind != mbr::kKindMeas && kind != mbr::kKindUreset)
+            || update_log_mass > 1U || (kick_x == nullptr) != (kick_z == nullptr)) {
+            return mbr::kErrInvalidArg;
+        }
         mbr::MbrStore* st = mbr::store_of(store);
         const size_t n = st->n_qubits;
         const size_t nw = st->nw;
-        size_t dummy = 0U;
-        if (!mul_within(batch_size, nw, kMaxElems, dummy)) return mbr::kErrInvalidArg;
-        if (!mbr::tail_clear(mx, n, nw) || !mbr::tail_clear(mz, n, nw)) {
+        uint8_t mk = 0U;
+        const int32_t prc = mbr::validate_batch_pauli(*st, batch_size, mx, mz, mkappa, mk);
+        if (prc != mbr::kOk) return prc;
+        if (kick_x != nullptr
+            && (!mbr::tail_clear(kick_x, n, nw) || !mbr::tail_clear(kick_z, n, nw))) {
             return mbr::kErrInvalidArg;
         }
-        const uint8_t mk = static_cast<uint8_t>(mkappa & 3U);
-        if (!mbr::is_hermitian(mx, mz, mk, nw)) return mbr::kErrInvalidArg;
-        if (kick_x != nullptr) {
-            if (!mbr::tail_clear(kick_x, n, nw) || !mbr::tail_clear(kick_z, n, nw)) {
-                return mbr::kErrInvalidArg;
-            }
-        }
-
         if (batch_size == 0U) return mbr::kOk;
         if (uniforms == nullptr || fx == nullptr || fz == nullptr
-            || nodes == nullptr || peaks == nullptr) {
+            || nodes == nullptr || peaks == nullptr
+            || (update_log_mass != 0U && log_mass == nullptr)) {
             return mbr::kErrInvalidArg;
         }
-        if (update_log_mass != 0U && log_mass == nullptr) return mbr::kErrInvalidArg;
 
         const size_t n_nodes_init = st->nodes.size();
         // flags_snap[s]: bit 0 = active, bit 1 = pre-kick s_bit, bit 2 = want1.
@@ -5431,15 +4237,11 @@ int32_t mbr_batch_step_meas(
                 continue;
             }
             const int64_t nid = nodes[s];
-            if (nid < 0 || static_cast<size_t>(nid) >= n_nodes_init) {
-                return mbr::kErrInvalidArg;
-            }
             uint8_t s_bit = 0U;
-            if (!mbr::tail_clear_and_pauli_anti(&fx[s * nw], &fz[s * nw], n, nw, mx, mz, s_bit)) {
-                return mbr::kErrInvalidArg;
-            }
             const double u_s = uniforms[s];
-            if (!std::isfinite(u_s) || u_s < 0.0 || u_s >= 1.0) {
+            if (nid < 0 || static_cast<size_t>(nid) >= n_nodes_init
+                || !mbr::tail_clear_and_pauli_anti(&fx[s * nw], &fz[s * nw], n, nw, mx, mz, s_bit)
+                || !std::isfinite(u_s) || u_s < 0.0 || u_s >= 1.0) {
                 return mbr::kErrInvalidArg;
             }
             const uint8_t w1 = (kick_x != nullptr && want_one_mask != nullptr && want_one_mask[s] != 0U)
@@ -5451,41 +4253,20 @@ int32_t mbr_batch_step_meas(
         }
         if (first_active == batch_size) return mbr::kOk;
 
-        // Pass 1: deduplicate active nodes and resolve MeasEntries (strong atomicity).
-        const int64_t nid0 = nid_snap[first_active];
         mbr::BatchMeasResolved res0;
-        const int32_t rc0 = mbr::store_meas_resolved(*st, nid0, event_id, kind, mx, mz, mk, res0);
-        if (rc0 != mbr::kOk) return rc0;
-
         bool all_same = true;
-        mbr::BatchDedupNode<mbr::BatchMeasResolved> dedup;
+        mbr::BatchDedup<int64_t, mbr::Int64KeyHash, mbr::BatchMeasResolved> dedup;
         mbr::BatchShotIdx shot_idx;
-
-        for (size_t s = first_active + 1U; s < batch_size; ++s) {
-            if ((flags_snap[s] & 1U) == 0U) continue;
-            const int64_t nid = nid_snap[s];
-            if (all_same) {
-                if (nid == nid0) continue;
-                all_same = false;
-                dedup.insert_new(nid0, res0);
-                shot_idx.init(batch_size);
-                for (size_t t = first_active; t < s; ++t) {
-                    if ((flags_snap[t] & 1U) != 0U) {
-                        shot_idx.set(t, 0U);
-                    }
-                }
-            }
-            int32_t loc = dedup.find_existing(nid);
-            if (loc < 0) {
-                mbr::BatchMeasResolved rv;
-                const int32_t rrc = mbr::store_meas_resolved(
-                    *st, nid, event_id, kind, mx, mz, mk, rv
-                );
-                if (rrc != mbr::kOk) return rrc;
-                loc = static_cast<int32_t>(dedup.insert_new(nid, rv));
-            }
-            shot_idx.set(s, static_cast<uint32_t>(loc));
-        }
+        const int32_t wrc = mbr::batch_dedup_walk(
+            batch_size, first_active,
+            [&](size_t s) { return (flags_snap[s] & 1U) != 0U; },
+            [&](size_t s) { return nid_snap[s]; },
+            [&](int64_t nid, mbr::BatchMeasResolved& out) {
+                return mbr::store_meas_resolved(*st, nid, event_id, kind, mx, mz, mk, out);
+            },
+            res0, all_same, dedup, shot_idx
+        );
+        if (wrc != mbr::kOk) return wrc;
 
         // Pass 2 (noexcept): apply measurements, kicks, node/peak/log_mass updates.
         const double neg_inf = -std::numeric_limits<double>::infinity();
@@ -5495,7 +4276,6 @@ int32_t mbr_batch_step_meas(
             const mbr::BatchMeasResolved& r = all_same ? res0 : dedup.at(shot_idx.get(s));
             uint64_t* fx_s = &fx[s * nw];
             uint64_t* fz_s = &fz[s * nw];
-            // Pre-kick s_bit snapshotted strictly BEFORE absorption or reset kicks.
             const bool s_bit = ((fl & 2U) != 0U);
             // Lockstep rule (IP11): true outcome is 1 iff u < p1(true), independent of frame sign.
             const bool inner_m = (r.child0 < 0)
@@ -5514,26 +4294,16 @@ int32_t mbr_batch_step_meas(
             const double p_ch = inner_m ? (1.0 - r.p0) : r.p0;
             if (out_p_chosen != nullptr) out_p_chosen[s] = p_ch;
             if (update_log_mass != 0U) {
-                if (p_ch <= 0.0) {
-                    log_mass[s] += neg_inf;
-                } else if (p_ch != 1.0) {
-                    log_mass[s] += std::log(p_ch);
-                }
+                if (p_ch <= 0.0) log_mass[s] += neg_inf;
+                else if (p_ch != 1.0) log_mass[s] += std::log(p_ch);
             }
-            if (kick_x != nullptr) {
-                const bool want1 = ((fl & 4U) != 0U);
-                if (true_m != want1) {
-                    mbr::xor_frame_words(fx_s, fz_s, kick_x, kick_z, nw);
-                }
+            if (kick_x != nullptr && (true_m != ((fl & 4U) != 0U))) {
+                mbr::xor_frame_words(fx_s, fz_s, kick_x, kick_z, nw);
             }
             if (out_true_m != nullptr) out_true_m[s] = true_m ? 1U : 0U;
         }
         return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
+    });
 }
 
 int32_t mbr_batch_step_peek(
@@ -5542,24 +4312,19 @@ int32_t mbr_batch_step_peek(
     const uint64_t* fx, const uint64_t* fz, const int64_t* nodes,
     double* out_p1
 ) {
-    try {
+    return mbr::mbr_catch_rc([&]() -> int32_t {
         if (store == nullptr || mx == nullptr || mz == nullptr) return mbr::kErrInvalidArg;
         mbr::MbrStore* st = mbr::store_of(store);
-        const size_t n = st->n_qubits;
-        const size_t nw = st->nw;
-        size_t dummy = 0U;
-        if (!mul_within(batch_size, nw, kMaxElems, dummy)) return mbr::kErrInvalidArg;
-        if (!mbr::tail_clear(mx, n, nw) || !mbr::tail_clear(mz, n, nw)) {
-            return mbr::kErrInvalidArg;
-        }
-        const uint8_t mk = static_cast<uint8_t>(mkappa & 3U);
-        if (!mbr::is_hermitian(mx, mz, mk, nw)) return mbr::kErrInvalidArg;
-
+        uint8_t mk = 0U;
+        const int32_t prc = mbr::validate_batch_pauli(*st, batch_size, mx, mz, mkappa, mk);
+        if (prc != mbr::kOk) return prc;
         if (batch_size == 0U) return mbr::kOk;
         if (fx == nullptr || fz == nullptr || nodes == nullptr || out_p1 == nullptr) {
             return mbr::kErrInvalidArg;
         }
 
+        const size_t n = st->n_qubits;
+        const size_t nw = st->nw;
         const size_t n_nodes_init = st->nodes.size();
         mbr::BatchSnap<int64_t> nid_snap;
         mbr::BatchSnap<uint8_t> sbit_snap;
@@ -5567,64 +4332,39 @@ int32_t mbr_batch_step_peek(
         sbit_snap.init(batch_size);
         for (size_t s = 0; s < batch_size; ++s) {
             const int64_t nid = nodes[s];
-            if (nid < 0 || static_cast<size_t>(nid) >= n_nodes_init) {
-                return mbr::kErrInvalidArg;
-            }
             uint8_t s_bit = 0U;
-            if (!mbr::tail_clear_and_pauli_anti(&fx[s * nw], &fz[s * nw], n, nw, mx, mz, s_bit)) {
+            if (nid < 0 || static_cast<size_t>(nid) >= n_nodes_init
+                || !mbr::tail_clear_and_pauli_anti(&fx[s * nw], &fz[s * nw], n, nw, mx, mz, s_bit)) {
                 return mbr::kErrInvalidArg;
             }
             nid_snap[s] = nid;
             sbit_snap[s] = s_bit;
         }
 
-        const int64_t nid0 = nid_snap[0];
         double p0_0 = 0.0;
-        const int32_t rc0 = mbr::store_meas_or_peek(
-            *st, nid0, event_id, mbr::kKindPeek, true,
-            mx, mz, mk, p0_0, nullptr, nullptr, nullptr, nullptr, nullptr
-        );
-        if (rc0 != mbr::kOk) return rc0;
-
         bool all_same = true;
-        mbr::BatchDedupNode<double> dedup;
+        mbr::BatchDedup<int64_t, mbr::Int64KeyHash, double> dedup;
         mbr::BatchShotIdx shot_idx;
-
-        for (size_t s = 1U; s < batch_size; ++s) {
-            const int64_t nid = nid_snap[s];
-            if (all_same) {
-                if (nid == nid0) continue;
-                all_same = false;
-                dedup.insert_new(nid0, p0_0);
-                shot_idx.init(batch_size);
-                for (size_t t = 0; t < s; ++t) {
-                    shot_idx.set(t, 0U);
-                }
-            }
-            int32_t loc = dedup.find_existing(nid);
-            if (loc < 0) {
-                double p0_v = 0.0;
-                const int32_t rrc = mbr::store_meas_or_peek(
+        const int32_t wrc = mbr::batch_dedup_walk(
+            batch_size, 0U,
+            [](size_t) { return true; },
+            [&](size_t s) { return nid_snap[s]; },
+            [&](int64_t nid, double& out_p0) {
+                return mbr::store_meas_or_peek(
                     *st, nid, event_id, mbr::kKindPeek, true,
-                    mx, mz, mk, p0_v, nullptr, nullptr, nullptr, nullptr, nullptr
+                    mx, mz, mk, out_p0, nullptr, nullptr, nullptr, nullptr, nullptr
                 );
-                if (rrc != mbr::kOk) return rrc;
-                loc = static_cast<int32_t>(dedup.insert_new(nid, p0_v));
-            }
-            shot_idx.set(s, static_cast<uint32_t>(loc));
-        }
+            },
+            p0_0, all_same, dedup, shot_idx
+        );
+        if (wrc != mbr::kOk) return wrc;
 
         for (size_t s = 0; s < batch_size; ++s) {
             const double p0 = all_same ? p0_0 : dedup.at(shot_idx.get(s));
-            const bool s_bit = (sbit_snap[s] != 0U);
-            out_p1[s] = std::clamp(s_bit ? p0 : (1.0 - p0), 0.0, 1.0);
+            out_p1[s] = std::clamp((sbit_snap[s] != 0U) ? p0 : (1.0 - p0), 0.0, 1.0);
         }
         return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
+    });
 }
 
 int32_t mbr_batch_step_postselect(
@@ -5635,21 +4375,14 @@ int32_t mbr_batch_step_postselect(
     int64_t* nodes, int16_t* peaks, double* log_mass,
     int64_t* out_fail_shot
 ) {
-    try {
+    return mbr::mbr_catch_rc([&]() -> int32_t {
         if (store == nullptr || mx == nullptr || mz == nullptr || out_fail_shot == nullptr) {
             return mbr::kErrInvalidArg;
         }
         mbr::MbrStore* st = mbr::store_of(store);
-        const size_t n = st->n_qubits;
-        const size_t nw = st->nw;
-        size_t dummy = 0U;
-        if (!mul_within(batch_size, nw, kMaxElems, dummy)) return mbr::kErrInvalidArg;
-        if (!mbr::tail_clear(mx, n, nw) || !mbr::tail_clear(mz, n, nw)) {
-            return mbr::kErrInvalidArg;
-        }
-        const uint8_t mk = static_cast<uint8_t>(mkappa & 3U);
-        if (!mbr::is_hermitian(mx, mz, mk, nw)) return mbr::kErrInvalidArg;
-
+        uint8_t mk = 0U;
+        const int32_t prc = mbr::validate_batch_pauli(*st, batch_size, mx, mz, mkappa, mk);
+        if (prc != mbr::kOk) return prc;
         if (batch_size == 0U) {
             *out_fail_shot = -1;
             return mbr::kOk;
@@ -5659,6 +4392,8 @@ int32_t mbr_batch_step_postselect(
             return mbr::kErrInvalidArg;
         }
 
+        const size_t n = st->n_qubits;
+        const size_t nw = st->nw;
         const size_t n_nodes_init = st->nodes.size();
         // flags_snap[s]: bit 0 = active, bit 1 = inner_m (= (desired & 1) ^ s_bit).
         mbr::BatchSnap<uint8_t> flags_snap;
@@ -5673,11 +4408,9 @@ int32_t mbr_batch_step_postselect(
                 continue;
             }
             const int64_t nid = nodes[s];
-            if (nid < 0 || static_cast<size_t>(nid) >= n_nodes_init) {
-                return mbr::kErrInvalidArg;
-            }
             uint8_t s_bit = 0U;
-            if (!mbr::tail_clear_and_pauli_anti(&fx[s * nw], &fz[s * nw], n, nw, mx, mz, s_bit)) {
+            if (nid < 0 || static_cast<size_t>(nid) >= n_nodes_init
+                || !mbr::tail_clear_and_pauli_anti(&fx[s * nw], &fz[s * nw], n, nw, mx, mz, s_bit)) {
                 return mbr::kErrInvalidArg;
             }
             const uint8_t inner_m = static_cast<uint8_t>((desired_bits[s] & 1U) ^ s_bit);
@@ -5690,43 +4423,20 @@ int32_t mbr_batch_step_postselect(
             return mbr::kOk;
         }
 
-        // Pass 1: resolve distinct active nodes.
-        const int64_t nid0 = nid_snap[first_active];
         mbr::BatchMeasResolved res0;
-        const int32_t rc0 = mbr::store_meas_resolved(
-            *st, nid0, event_id, mbr::kKindPost, mx, mz, mk, res0
-        );
-        if (rc0 != mbr::kOk) return rc0;
-
         bool all_same = true;
-        mbr::BatchDedupNode<mbr::BatchMeasResolved> dedup;
+        mbr::BatchDedup<int64_t, mbr::Int64KeyHash, mbr::BatchMeasResolved> dedup;
         mbr::BatchShotIdx shot_idx;
-
-        for (size_t s = first_active + 1U; s < batch_size; ++s) {
-            if ((flags_snap[s] & 1U) == 0U) continue;
-            const int64_t nid = nid_snap[s];
-            if (all_same) {
-                if (nid == nid0) continue;
-                all_same = false;
-                dedup.insert_new(nid0, res0);
-                shot_idx.init(batch_size);
-                for (size_t t = first_active; t < s; ++t) {
-                    if ((flags_snap[t] & 1U) != 0U) {
-                        shot_idx.set(t, 0U);
-                    }
-                }
-            }
-            int32_t loc = dedup.find_existing(nid);
-            if (loc < 0) {
-                mbr::BatchMeasResolved rv;
-                const int32_t rrc = mbr::store_meas_resolved(
-                    *st, nid, event_id, mbr::kKindPost, mx, mz, mk, rv
-                );
-                if (rrc != mbr::kOk) return rrc;
-                loc = static_cast<int32_t>(dedup.insert_new(nid, rv));
-            }
-            shot_idx.set(s, static_cast<uint32_t>(loc));
-        }
+        const int32_t wrc = mbr::batch_dedup_walk(
+            batch_size, first_active,
+            [&](size_t s) { return (flags_snap[s] & 1U) != 0U; },
+            [&](size_t s) { return nid_snap[s]; },
+            [&](int64_t nid, mbr::BatchMeasResolved& out) {
+                return mbr::store_meas_resolved(*st, nid, event_id, mbr::kKindPost, mx, mz, mk, out);
+            },
+            res0, all_same, dedup, shot_idx
+        );
+        if (wrc != mbr::kOk) return wrc;
 
         // Pass 1b (read-only validation): verify ALL active shots are possible before any mutation.
         for (size_t s = first_active; s < batch_size; ++s) {
@@ -5748,26 +4458,18 @@ int32_t mbr_batch_step_postselect(
             const uint8_t fl = flags_snap[s];
             if ((fl & 1U) == 0U) continue;
             const mbr::BatchMeasResolved& r = all_same ? res0 : dedup.at(shot_idx.get(s));
-            uint64_t* fx_s = &fx[s * nw];
-            uint64_t* fz_s = &fz[s * nw];
             const bool inner_m = ((fl & 2U) != 0U);
             if (r.meas_type == mbr::kMeasAbsorbed && inner_m) {
-                mbr::xor_frame_words(fx_s, fz_s, r.absorb_x, r.absorb_z, nw);
+                mbr::xor_frame_words(&fx[s * nw], &fz[s * nw], r.absorb_x, r.absorb_z, nw);
             }
             nodes[s] = inner_m ? r.child1 : r.child0;
             const int16_t cpk = inner_m ? r.pk1 : r.pk0;
             if (peaks[s] < cpk) peaks[s] = cpk;
             const double p_ch = inner_m ? (1.0 - r.p0) : r.p0;
-            if (p_ch != 1.0) {
-                log_mass[s] += std::log(p_ch);
-            }
+            if (p_ch != 1.0) log_mass[s] += std::log(p_ch);
         }
         return mbr::kOk;
-    } catch (const std::bad_alloc&) {
-        return mbr::kErrOom;
-    } catch (...) {
-        return mbr::kErrInvalidArg;
-    }
+    });
 }
 
 }  // extern "C"

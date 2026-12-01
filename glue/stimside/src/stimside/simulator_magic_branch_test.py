@@ -474,8 +474,8 @@ def test_t4_batched_walk_matches_per_shot_and_dense() -> None:
                     _phase_aligned_diff(psi_b, psi_s),
                     _phase_aligned_diff(psi_b, denses[s].psi),
                 )
-                m_b = batch.branch_mass(s)
-                m_s = singles[s].branch_mass(0)
+                m_b = math.exp(float(batch.log_mass[s]))
+                m_s = math.exp(float(singles[s].log_mass[0]))
                 m_d = math.exp(denses[s].log_mass)
                 max_mass_diff = max(max_mass_diff, abs(m_b - m_s), abs(m_b - m_d))
                 # Verify big-endian and unnormalized scaling.
@@ -1591,37 +1591,53 @@ def test_v3_lowering_cap_on_warm_store_matches_cold_store() -> None:
     with pytest.raises(QueryBudgetExceededError):
         sim_cold.run()
 
-    # Direct C++ BranchStore cache hits (step_rotations, step_meas, step_peek) also enforce lowered cap.
+    # Direct C++ BranchStore cache hits (batch_step_rotations, batch_step_meas, batch_step_peek) also enforce lowered cap.
     with bk.BranchStore(6, max_components=64) as store:
+        gx_ccz = np.array([[1], [2], [4]], dtype=np.uint64)
+        gz_ccz = np.zeros((3, 1), dtype=np.uint64)
         x_ccz = np.array([[1], [2], [4], [3], [5], [6], [7]], dtype=np.uint64)
         z_ccz = np.zeros((7, 1), dtype=np.uint64)
         k_ccz = np.zeros(7, dtype=np.uint8)
         e_ccz = np.array([1, 1, 1, 7, 7, 7, 1], dtype=np.uint8)
-        n1 = store.step_rotations(0, 1, bk.MBR_KIND_CCZ, 0, x_ccz, z_ccz, k_ccz, e_ccz)
-        n2 = store.step_rotations(n1, 2, bk.MBR_KIND_CCZ, 0, x_ccz << 3, z_ccz, k_ccz, e_ccz)
+        fm_ccz = np.array([1, 2, 4, 3, 5, 6, 7], dtype=np.uint32)
+        fx1 = np.zeros((1, 1), dtype=np.uint64)
+        fz1 = np.zeros((1, 1), dtype=np.uint64)
+        nd = np.zeros(1, dtype=np.int64)
+        pk = np.ones(1, dtype=np.int16)
+        store.batch_step_rotations(1, bk.MBR_KIND_CCZ, gx_ccz, gz_ccz, x_ccz, z_ccz, k_ccz, e_ccz, fm_ccz, fx1, fz1, nd, pk)
+        store.batch_step_rotations(2, bk.MBR_KIND_CCZ, gx_ccz << 3, gz_ccz, x_ccz << 3, z_ccz, k_ccz, e_ccz, fm_ccz, fx1, fz1, nd, pk)
+        n2 = int(nd[0])
         # Z_0 anticommutes with pending X-type CCZ rotations -> resolves to 4 branches!
         mx0 = np.zeros(1, dtype=np.uint64)
         mz0 = np.array([1], dtype=np.uint64)
-        p0_peek = store.step_peek(n2, 3, mx0, mz0, 0)
-        assert 0.0 <= p0_peek <= 1.0
-        p0, c0, c1, *_ = store.step_meas(n2, 4, bk.MBR_KIND_MEAS, mx0, mz0, 0)
-        assert c0 >= 0 and c1 >= 0
+        p1_out = np.zeros(1, dtype=np.float64)
+        store.batch_step_peek(3, mx0, mz0, 0, fx1, fz1, nd, p1_out)
+        assert 0.0 <= float(p1_out[0]) <= 1.0
+        nd_m = np.array([n2], dtype=np.int64)
+        pk_m = np.ones(1, dtype=np.int16)
+        lm_m = np.zeros(1, dtype=np.float64)
+        store.batch_step_meas(4, bk.MBR_KIND_MEAS, mx0, mz0, 0, np.array([0.25]), fx1.copy(), fz1.copy(), nd_m, pk_m, log_mass=lm_m)
+        assert int(nd_m[0]) >= 0
         # Also populate a cached rotation whose child resolves to 4 branches.
-        n_rot = store.step_rotations(
-            n2, 5, bk.MBR_KIND_T, 0,
-            mx0.reshape(1, 1), mz0.reshape(1, 1), np.zeros(1, np.uint8), np.array([1], np.uint8),
+        nd_r = np.array([n2], dtype=np.int64)
+        pk_r = np.ones(1, dtype=np.int16)
+        store.batch_step_rotations(
+            5, bk.MBR_KIND_T, mx0.reshape(1, 1), mz0.reshape(1, 1), mx0.reshape(1, 1), mz0.reshape(1, 1),
+            np.zeros(1, dtype=np.uint8), np.array([1], dtype=np.uint8), np.array([1], dtype=np.uint32),
+            fx1, fz1, nd_r, pk_r,
         )
-        assert store.node_info(n_rot)[0] == 4
+        assert store.node_info(int(nd_r[0]))[0] == 4
         # Lower cap to 2 without clearing: cached peek, meas, and rotation hits must all raise BranchBudgetError.
         store.set_max_components(2)
         with pytest.raises(bk.BranchBudgetError):
-            store.step_peek(n2, 3, mx0, mz0, 0)
+            store.batch_step_peek(3, mx0, mz0, 0, fx1, fz1, np.array([n2], dtype=np.int64), p1_out)
         with pytest.raises(bk.BranchBudgetError):
-            store.step_meas(n2, 4, bk.MBR_KIND_MEAS, mx0, mz0, 0)
+            store.batch_step_meas(4, bk.MBR_KIND_MEAS, mx0, mz0, 0, np.array([0.25]), fx1.copy(), fz1.copy(), np.array([n2], dtype=np.int64), np.ones(1, dtype=np.int16), log_mass=np.zeros(1))
         with pytest.raises(bk.BranchBudgetError):
-            store.step_rotations(
-                n2, 5, bk.MBR_KIND_T, 0,
-                mx0.reshape(1, 1), mz0.reshape(1, 1), np.zeros(1, np.uint8), np.array([1], np.uint8),
+            store.batch_step_rotations(
+                5, bk.MBR_KIND_T, mx0.reshape(1, 1), mz0.reshape(1, 1), mx0.reshape(1, 1), mz0.reshape(1, 1),
+                np.zeros(1, dtype=np.uint8), np.array([1], dtype=np.uint8), np.array([1], dtype=np.uint32),
+                fx1, fz1, np.array([n2], dtype=np.int64), np.ones(1, dtype=np.int16),
             )
 
     del sim, sim_keep, sim_cold
@@ -2805,18 +2821,28 @@ def test_v19_ip8_shared_pauli_keys_and_content_state_merging() -> None:
         z_t = np.zeros((1, 1), dtype=np.uint64)
         k_t = np.zeros(1, dtype=np.uint8)
         e_t = np.array([1], dtype=np.uint8)
-        n1 = store.step_rotations(0, 1, bk.MBR_KIND_T, 0, x_t, z_t, k_t, e_t)
+        fm_t = np.array([1], dtype=np.uint32)
+        fx1 = np.zeros((1, 1), dtype=np.uint64)
+        fz1 = np.zeros((1, 1), dtype=np.uint64)
+        nd = np.zeros(1, dtype=np.int64)
+        pk = np.ones(1, dtype=np.int16)
+        store.batch_step_rotations(1, bk.MBR_KIND_T, x_t, z_t, x_t, z_t, k_t, e_t, fm_t, fx1, fz1, nd, pk)
+        n1 = int(nd[0])
         mx = np.zeros(1, dtype=np.uint64)
         mz = np.array([1], dtype=np.uint64)
-        p0_m, c0_m, c1_m, mt_m, _, _ = store.step_meas(n1, 10, bk.MBR_KIND_MEAS, mx, mz, 0)
+        u0 = np.array([0.9], dtype=np.float64)
+        nd_m, pk_m, lm_m, pc_m = np.array([n1], dtype=np.int64), np.ones(1, dtype=np.int16), np.zeros(1), np.zeros(1)
+        store.batch_step_meas(10, bk.MBR_KIND_MEAS, mx, mz, 0, u0, fx1.copy(), fz1.copy(), nd_m, pk_m, log_mass=lm_m, out_p_chosen=pc_m)
         nodes_after_meas = store.node_count
-        p0_u, c0_u, c1_u, mt_u, _, _ = store.step_meas(n1, 10, bk.MBR_KIND_URESET, mx, mz, 0)
-        p0_p, c0_p, c1_p, mt_p, _, _ = store.step_meas(n1, 10, bk.MBR_KIND_POST, mx, mz, 0)
-        p0_pk = store.step_peek(n1, 10, mx, mz, 0)
+        nd_u, pk_u = np.array([n1], dtype=np.int64), np.ones(1, dtype=np.int16)
+        store.batch_step_meas(10, bk.MBR_KIND_URESET, mx, mz, 0, u0, fx1.copy(), fz1.copy(), nd_u, pk_u, update_log_mass=False)
+        nd_p, pk_p, lm_p = np.array([n1], dtype=np.int64), np.ones(1, dtype=np.int16), np.zeros(1)
+        assert store.batch_step_postselect(10, mx, mz, 0, np.array([0], dtype=np.uint8), fx1.copy(), fz1.copy(), nd_p, pk_p, lm_p) == -1
+        p1_pk = np.zeros(1, dtype=np.float64)
+        store.batch_step_peek(10, mx, mz, 0, fx1, fz1, np.array([n1], dtype=np.int64), p1_pk)
         assert store.node_count == nodes_after_meas
-        assert (p0_u, c0_u, c1_u, mt_u) == (p0_m, c0_m, c1_m, mt_m)
-        assert (p0_p, c0_p, c1_p, mt_p) == (p0_m, c0_m, c1_m, mt_m)
-        assert p0_pk == pytest.approx(p0_m, abs=1e-15)
+        assert int(nd_u[0]) == int(nd_m[0]) and int(nd_p[0]) == int(nd_m[0])
+        assert 1.0 - float(p1_pk[0]) == pytest.approx(float(pc_m[0]), abs=1e-15)
         cnt = store.counters()
         assert cnt["transitions_new"]["MEAS"] == 1
         assert cnt["transitions_new"]["URESET"] == 0 and cnt["transitions_hit"]["URESET"] == 1
@@ -2911,17 +2937,24 @@ def test_v19_ip8_shared_pauli_keys_and_content_state_merging() -> None:
         z_ccz = np.zeros((7, 1), dtype=np.uint64)
         k_ccz = np.zeros(7, dtype=np.uint8)
         e_ccz = np.array([1, 1, 1, 7, 7, 7, 1], dtype=np.uint8)
-        n1 = store.step_rotations(0, 1, bk.MBR_KIND_CCZ, 0, x_ccz, z_ccz, k_ccz, e_ccz)
-        n2 = store.step_rotations(n1, 2, bk.MBR_KIND_CCZ, 0, x_ccz << 3, z_ccz, k_ccz, e_ccz)
-        # Measuring X_0? Better: measure Z_0 (commutes with Z? No, x_ccz is X-type, so Z_0 anticommutes -> resolves 4 branches!)
-        mz0 = np.array([1], dtype=np.uint64)
-        mx0 = np.zeros(1, dtype=np.uint64)
-        # Apply batch_step_meas on 1 shot from n2 -> records peak == 4 even if post-state collapses!
+        fm_ccz = np.array([1, 2, 4, 3, 5, 6, 7], dtype=np.uint32)
         fx = np.zeros((1, 1), dtype=np.uint64)
         fz = np.zeros((1, 1), dtype=np.uint64)
-        nodes = np.array([n2], dtype=np.int64)
-        peaks = np.array([1], dtype=np.int16)
+        nodes = np.zeros(1, dtype=np.int64)
+        peaks = np.ones(1, dtype=np.int16)
+        store.batch_step_rotations(
+            1, bk.MBR_KIND_CCZ, x_ccz[:3], z_ccz[:3], x_ccz, z_ccz, k_ccz, e_ccz, fm_ccz,
+            fx, fz, nodes, peaks,
+        )
+        store.batch_step_rotations(
+            2, bk.MBR_KIND_CCZ, x_ccz[:3] << 3, z_ccz[:3], x_ccz << 3, z_ccz, k_ccz, e_ccz, fm_ccz,
+            fx, fz, nodes, peaks,
+        )
+        n2 = int(nodes[0])
+        mz0 = np.array([1], dtype=np.uint64)
+        mx0 = np.zeros(1, dtype=np.uint64)
         u = np.array([0.1], dtype=np.float64)
+        peaks[:] = 1
         store.batch_step_meas(3, bk.MBR_KIND_MEAS, mx0, mz0, 0, u, fx, fz, nodes, peaks, update_log_mass=False)
         assert int(peaks[0]) == 4
         # Warm hit on same transition must STILL record peak == 4 and trip when cap lowered to 2!

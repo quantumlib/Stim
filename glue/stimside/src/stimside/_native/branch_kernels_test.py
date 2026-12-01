@@ -48,110 +48,30 @@ from typing import Any
 import numpy as np
 import pytest
 
-from stimside._native import branch_kernels as bk
+from stimside._native import branch_kernels as _prod_bk
 
-_NATIVE_DIR = Path(bk.__file__).resolve().parent
+_NATIVE_DIR = Path(_prod_bk.__file__).resolve().parent
 _SRC_DIR = _NATIVE_DIR.parents[1]
+_TEST_API_DIR = _SRC_DIR.parent / "test_data" / "branch_test_api"
 _ORACLE_DIR = _SRC_DIR.parent / "test_data" / "branch_oracle"
-_REF_MOD_NAMES = ("bqfe", "mfe", "bsm")
-_OMEGA = complex(math.sqrt(0.5), math.sqrt(0.5))
-_OMEGA_P = tuple(_OMEGA**k for k in range(8))
-_IPOW = (1.0 + 0.0j, 1.0j, -1.0 + 0.0j, -1.0j)
+if str(_TEST_API_DIR) not in sys.path:
+    sys.path.insert(0, str(_TEST_API_DIR))
+import branch_test_helpers as _bth  # type: ignore[import-not-found]
 
-
-# =============================================================================================
-# Shared Bit-Word & Canonical-Key Helpers
-# =============================================================================================
-
-
-def _nw(n: int) -> int:
-    return (n + 63) // 64
-
-
-def _int_to_words(val: int, nw: int) -> np.ndarray:
-    out = np.zeros(nw, dtype=np.uint64)
-    v = int(val)
-    for w in range(nw):
-        out[w] = np.uint64(v & 0xFFFFFFFFFFFFFFFF)
-        v >>= 64
-    return out
-
-
-def _words_to_int(words: np.ndarray) -> int:
-    val = 0
-    for w in range(len(words) - 1, -1, -1):
-        val = (val << 64) | int(words[w])
-    return val
-
-
-def _rand_mask(rng: np.random.Generator, n: int) -> int:
-    nw = _nw(n)
-    raw = rng.integers(0, 1 << 64, size=nw, dtype=np.uint64)
-    rem = n & 63
-    if rem:
-        raw[-1] &= np.uint64((1 << rem) - 1)
-    return _words_to_int(raw)
-
-
-def _herm_kappa(x_int: int, z_int: int, neg: bool = False) -> int:
-    return ((x_int & z_int).bit_count() + (2 if neg else 0)) & 3
-
-
-def _anti_int(x1: int, z1: int, x2: int, z2: int) -> int:
-    return ((x1 & z2) ^ (z1 & x2)).bit_count() & 1
-
-
-def _pauli_mul_int(
-    x1: int, z1: int, k1: int, x2: int, z2: int, k2: int
-) -> tuple[int, int, int]:
-    """Multiply (i^k1 X(x1) Z(z1)) (i^k2 X(x2) Z(z2)) (Z acts first)."""
-    k = (k1 + k2 + 2 * (z1 & x2).bit_count()) & 3
-    return x1 ^ x2, z1 ^ z2, k
-
-
-def _norm_sign_plus_int(x: int, z: int, k: int) -> tuple[int, bool]:
-    pc = (x & z).bit_count() & 3
-    if ((k - pc) & 3) == 2:
-        return (k + 2) & 3, True
-    return k & 3, False
-
-
-def _bqfe_key_bytes(q: Any) -> bytes:
-    """Serialize a canonical `bqfe.Q` to the exact canonical byte key format of `BranchState`."""
-    qc = q.copy()
-    qc.canon()
-    n = int(qc.n)
-    d = len(qc.cols)
-    nw = _nw(n)
-    parts = [struct.pack("<II", n, d)]
-    parts.append(int(qc.h).to_bytes(nw * 8, "little"))
-    for col in qc.cols:
-        parts.append(int(col).to_bytes(nw * 8, "little"))
-    parts.append(bytes(int(x) & 0xFF for x in qc.ell))
-    n_tri = (d * (d - 1)) // 2
-    g_bytes = (n_tri + 7) // 8
-    g_buf = bytearray(g_bytes)
-    bit = 0
-    for j in range(d):
-        gj = int(qc.gam[j])
-        for k in range(j + 1, d):
-            if (gj >> k) & 1:
-                g_buf[bit >> 3] |= 1 << (bit & 7)
-            bit += 1
-    parts.append(bytes(g_buf))
-    return b"".join(parts)
-
-
-def _phase_aligned_diff(a: np.ndarray, b: np.ndarray) -> float:
-    ov = np.vdot(b, a)
-    if abs(ov) > 1e-15:
-        b = b * (ov / abs(ov))
-    return float(np.max(np.abs(a - b)))
-
-
-# =============================================================================================
-# Section A — Vendored Test-Data Oracle Loader (`test_data/branch_oracle`) & Dense Helper
-# =============================================================================================
+bk = _bth.load_test_api()
+_OMEGA = _bth.OMEGA
+_OMEGA_P = _bth.OMEGA_P
+_IPOW = _bth.IPOW
+_nw = _bth.nw
+_int_to_words = _bth.int_to_words
+_words_to_int = _bth.words_to_int
+_rand_mask = _bth.rand_mask
+_herm_kappa = _bth.herm_kappa
+_anti_int = _bth.anti_int
+_pauli_mul_int = _bth.pauli_mul_int
+_norm_sign_plus_int = _bth.norm_sign_plus_int
+_bqfe_key_bytes = _bth.bqfe_key_bytes
+_phase_aligned_diff = _bth.phase_aligned_diff
 
 
 @contextlib.contextmanager
@@ -159,23 +79,8 @@ def _oracle_modules():
     """Load vendored `test_data/branch_oracle/{bqfe,mfe,bsm}` cleanly, restoring `sys.path`/`sys.modules`."""
     if not _ORACLE_DIR.is_dir():
         pytest.skip(f"Vendored branch oracle not present (wheel-only install): {_ORACLE_DIR}")
-    saved_path = list(sys.path)
-    saved_mods = {name: sys.modules.get(name) for name in _REF_MOD_NAMES}
-    for name in _REF_MOD_NAMES:
-        sys.modules.pop(name, None)
-    sys.path.insert(0, str(_ORACLE_DIR))
-    try:
-        bqfe = importlib.import_module("bqfe")
-        mfe = importlib.import_module("mfe")
-        bsm = importlib.import_module("bsm")
-        yield (bqfe, mfe, bsm)
-    finally:
-        sys.path[:] = saved_path
-        for name, mod in saved_mods.items():
-            if mod is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = mod
+    with _bth.oracle_modules() as mods:
+        yield mods
 
 
 class _DenseOps:
@@ -526,6 +431,7 @@ def _make_commuting_paulis_int(
     return out
 
 
+@pytest.mark.slow
 def test_t14b_mfe_differential_clifford_split_resolve_and_qturns() -> None:
     """T14b: Differential verification vs `mfe.py` (`is_clifford`, `choose_split`, resolve, qturns)."""
     rng = np.random.default_rng(20260502)
@@ -1289,8 +1195,13 @@ def test_t14c_optional_authors_circuit_env_replay() -> None:
 
 def test_t15_exhaustive_46_symbol_hostile_abi_sweep() -> None:
     """Probe EVERY single one of the `mbr_*` symbols with hostile C ABI inputs + wrapper checks."""
-    assert len(bk._SPECS) == 48
-    lib = bk.get_branch_kernels_lib()
+    prod_names = {name for name, _, _ in _prod_bk._SPECS}
+    test_names = {name for name, _, _ in bk._TEST_SPECS}
+    all_specs = bk._all_specs()
+    assert prod_names.isdisjoint(test_names)
+    assert prod_names | test_names == {name for name, _, _ in all_specs}
+    assert _prod_bk.get_branch_kernels_lib().mbr_abi_v2() == 1
+    lib = bk.get_branch_test_lib()
     probed: set[str] = set()
 
     def call(name: str, *args: Any) -> Any:
@@ -1298,7 +1209,7 @@ def test_t15_exhaustive_46_symbol_hostile_abi_sweep() -> None:
         return getattr(lib, name)(*args)
 
     # 1-2. abi & live_states
-    assert call("mbr_abi_v1") == 1
+    assert call("mbr_abi_v2") == 1
     assert call("mbr_live_states") == 0
 
     # Reusable valid scratch buffers for n = 5 (nw = 1, dirty tail bit = 1 << 5)
@@ -1595,18 +1506,10 @@ def test_t15_exhaustive_46_symbol_hostile_abi_sweep() -> None:
     assert call("mbr_store_step_peek", h_store, nid_drift2, 999, bk.addr(z0), bk.addr(z_q0), 0, ctypes.addressof(out_f64)) == bk.MBR_ERR_FLOAT_DRIFT
     assert nid_drift >= 1
 
-    # 40-41. mbr_store_counters & mbr_store_branches_hist
+    # 40. mbr_store_counters
     assert call("mbr_store_counters", 0, bk.addr(out_cnt)) == bk.MBR_ERR_INVALID_ARG
     assert call("mbr_store_counters", h_store, 0) == bk.MBR_ERR_INVALID_ARG
     assert call("mbr_store_counters", h_store, bk.addr(out_cnt)) == bk.MBR_OK
-    assert call("mbr_store_branches_hist", 0, 0, 0, 0, ctypes.addressof(out_sz)) == bk.MBR_ERR_INVALID_ARG
-    assert call("mbr_store_branches_hist", h_store, 0, 0, 0, 0) == bk.MBR_ERR_INVALID_ARG
-    assert call("mbr_store_branches_hist", h_store, 0, 0, 0, ctypes.addressof(out_sz)) == bk.MBR_OK
-    assert int(out_sz.value) >= 2
-    hk = np.zeros(1, dtype=np.uint64)
-    hc = np.zeros(1, dtype=np.uint64)
-    assert call("mbr_store_branches_hist", h_store, bk.addr(hk), bk.addr(hc), 1, ctypes.addressof(out_sz)) == bk.MBR_ERR_INVALID_ARG  # cap < n_entries
-    assert call("mbr_store_branches_hist", h_store, 0, bk.addr(hc), int(out_sz.value), ctypes.addressof(out_sz)) == bk.MBR_ERR_INVALID_ARG
 
     # 42-46. WP6 mbr_batch_step_* hostile checks (nulls, kinds, >30 gens/qturns, dirty tails, OOB nodes,
     #        mismatched kick_x/z, update_log_mass>1, -3 drift, -4 budget atomicity)
@@ -1689,8 +1592,8 @@ def test_t15_exhaustive_46_symbol_hostile_abi_sweep() -> None:
         call("mbr_state_destroy", h)
     call("mbr_store_destroy", h_store)
 
-    # Assert ALL 46 symbols were probed!
-    assert probed == {name for name, _, _ in bk._SPECS}
+    # Assert ALL symbols (production + test-only) were probed!
+    assert probed == {name for name, _, _ in all_specs}
     assert bk.BranchState.live_states() == 0
     assert bk.BranchStore.live_stores() == 0
 
@@ -1921,13 +1824,17 @@ _OOM_CHILD = r"""
 import ctypes, json, sys
 import numpy as np
 sys.path.insert(0, sys.argv[1])
+sys.path.insert(0, sys.argv[3])
 fi = ctypes.CDLL(sys.argv[2])
 fi.fi_arm.argtypes = [ctypes.c_long]
 fi.fi_count.restype = ctypes.c_long
-from stimside._native import branch_kernels as bk
+from stimside._native import branch_kernels as prod_bk
+import branch_test_helpers as _bth
+bk = _bth.load_test_api()
 
-lib = bk.get_branch_kernels_lib()
-assert bk.branch_abi_ok() is True
+lib = bk.get_branch_test_lib()
+assert prod_bk.branch_abi_ok() is True
+assert prod_bk.get_branch_kernels_lib().mbr_abi_v2() == 1
 
 def arm_call(fn, k):
     fi.fi_arm(k)
@@ -1995,7 +1902,7 @@ def assert_store_intact(st, snap):
     nc0, denses0, infos0, _ = snap
     assert st.node_count == nc0, f"node_count changed {st.node_count} != {nc0}"
     cnt = st.counters()
-    assert sum(cnt["branches_hist"].values()) == nc0, f"hist sum mismatch: {cnt['branches_hist']} vs {nc0}"
+    assert cnt["store_nodes"] == nc0, f"store_nodes mismatch: {cnt['store_nodes']} vs {nc0}"
     for i in range(nc0):
         assert st.node_info(i) == infos0[i], f"node_info changed for {i}"
         assert np.array_equal(st.node_dense(i, "big"), denses0[i]), f"node_dense changed for {i}"
@@ -2331,7 +2238,7 @@ def _assert_batch_untouched(c):
     nc0, denses0, infos0, _cnt0 = c["snap"]
     _check(st.node_count >= nc0, f"node_count shrank {st.node_count} < {nc0}")
     cnt = st.counters()
-    _check(sum(cnt["branches_hist"].values()) == st.node_count, f"hist sum mismatch: {cnt['branches_hist']} vs {st.node_count}")
+    _check(cnt["store_nodes"] == st.node_count, f"store_nodes mismatch: {cnt['store_nodes']} vs {st.node_count}")
     for nid in range(nc0):
         _check(st.node_info(nid) == infos0[nid], f"pre-existing node {nid} info changed")
         _check(np.array_equal(st.node_dense(nid, "big"), denses0[nid]), f"pre-existing node {nid} dense changed")
@@ -2468,7 +2375,7 @@ pk_b = np.zeros(1, np.uint8)
 pe_b = np.zeros(1, np.uint8)
 
 zero_calls = {
-    "mbr_abi_v1": lambda: lib.mbr_abi_v1(),
+    "mbr_abi_v2": lambda: lib.mbr_abi_v2(),
     "mbr_live_states": lambda: lib.mbr_live_states(),
     "mbr_live_stores": lambda: lib.mbr_live_stores(),
     "mbr_state_header": lambda: lib.mbr_state_header(st_z._handle, ctypes.addressof(out_sz), ctypes.addressof(out_sz2), ctypes.addressof(out_u32)),
@@ -2482,7 +2389,6 @@ zero_calls = {
     "mbr_store_node_info": lambda: lib.mbr_store_node_info(store_z._handle, 0, ctypes.addressof(out_sz), ctypes.addressof(out_sz2), ctypes.addressof(out_u32)),
     "mbr_store_node_pending": lambda: lib.mbr_store_node_pending(store_z._handle, ids_z["n1"], bk.addr(px_b), bk.addr(pz_b), bk.addr(pk_b), bk.addr(pe_b)),
     "mbr_store_counters": lambda: lib.mbr_store_counters(store_z._handle, bk.addr(out_cnt)),
-    "mbr_store_branches_hist": lambda: lib.mbr_store_branches_hist(store_z._handle, bk.addr(out_hk), bk.addr(out_hc), 4, ctypes.addressof(out_sz)),
     "mbr_store_step_rotations_cache_hit": lambda: lib.mbr_store_step_rotations(store_z._handle, 0, 900, bk.MBR_KIND_T, 0, 1, bk.addr(x0), bk.addr(z0), bk.addr(k0), bk.addr(e1), ctypes.addressof(out_i64)),
     "mbr_store_step_qturns_cache_hit": lambda: lib.mbr_store_step_qturns(store_z._handle, 0, 901, bk.MBR_KIND_SKIP, 0, 1, bk.addr(x0), bk.addr(z0), bk.addr(k0), ctypes.addressof(out_i64)),
     "mbr_batch_step_rotations_warm_4096": lambda: (
@@ -2554,8 +2460,11 @@ def test_t15_genuine_cpp_oom_all_allocating_entrypoints(tmp_path: Path) -> None:
                 if asan_opts
                 else "verify_asan_link_order=0"
             )
+    # Pre-build native libraries before LD_PRELOAD interposes operator new in the child.
+    _prod_bk.get_branch_kernels_lib()
+    bk.get_branch_test_lib()
     proc = subprocess.run(
-        [sys.executable, "-B", "-c", _OOM_CHILD, str(_SRC_DIR), str(so)],
+        [sys.executable, "-B", "-c", _OOM_CHILD, str(_SRC_DIR), str(so), str(_TEST_API_DIR)],
         capture_output=True,
         text=True,
         env=env,
@@ -2565,7 +2474,7 @@ def test_t15_genuine_cpp_oom_all_allocating_entrypoints(tmp_path: Path) -> None:
     assert proc.returncode == 0, f"OOM child rc={proc.returncode}\n{proc.stdout}\n{proc.stderr[-3000:]}"
     rep = json.loads(proc.stdout.strip().splitlines()[-1])
     assert len(rep["allocating"]) == 33
-    assert len(rep["zero_alloc"]) == 22
+    assert len(rep["zero_alloc"]) == 21
     assert all(v["allocs"] >= 1 and v["tested_ks"] >= 1 for v in rep["allocating"].values())
     assert all(v == 0 for v in rep["zero_alloc"].values())
 
@@ -2671,9 +2580,12 @@ def test_t15_multithreaded_independent_and_shared_store() -> None:
 _FORK_CHILD = r"""
 import os, signal, sys, threading, time
 sys.path.insert(0, sys.argv[1])
+sys.path.insert(0, sys.argv[2])
 import numpy as np
-from stimside._native import branch_kernels as bk
+from stimside._native import branch_kernels as prod_bk
 from stimside._magic.branch_backend import _FORK_POISON_MSG, _SharedBranchStore
+import branch_test_helpers as _bth
+bk = _bth.load_test_api()
 
 def watchdog():
     time.sleep(45)
@@ -2751,7 +2663,7 @@ class GateLib:
         self._inner = inner
     def __getattr__(self, name):
         fn = getattr(self._inner, name)
-        if name != "mbr_store_step_rotations":
+        if name != "mbr_batch_step_rotations":
             return fn
         def held(*args):
             inside2.set()
@@ -2759,13 +2671,20 @@ class GateLib:
             return fn(*args)
         return held
 shared_busy.native._lib = GateLib(real_lib)
+_fx1 = np.zeros((1, 1), np.uint64)
+_fz1 = np.zeros((1, 1), np.uint64)
+_nd1 = np.zeros(1, np.int64)
+_pk1 = np.ones(1, np.int16)
+_fm1 = np.array([1], np.uint32)
 def hold_native():
-    with shared_busy.lock:
-        shared_busy.step_rotations_unlocked(
-            0, 1, bk.MBR_KIND_T, 0,
-            np.array([[1]], np.uint64), np.array([[0]], np.uint64),
-            np.array([0], np.uint8), np.array([1], np.uint8),
-        )
+    shared_busy.call_native(
+        "batch_step_rotations",
+        1, prod_bk.MBR_KIND_T,
+        np.array([[1]], np.uint64), np.array([[0]], np.uint64),
+        np.array([[1]], np.uint64), np.array([[0]], np.uint64),
+        np.array([0], np.uint8), np.array([1], np.uint8), _fm1,
+        _fx1, _fz1, _nd1, _pk1,
+    )
 t2 = threading.Thread(target=hold_native)
 t2.start()
 assert inside2.wait(15)
@@ -2797,12 +2716,16 @@ assert shared_busy.counters()["store_nodes"] == 2
 shared_clr = _SharedBranchStore(4)
 fid_c = shared_clr.advance_frame(0, ("U", "H", (0,)))
 shared_clr.get_or_compile_event((fid_c, "T", 0), lambda: ("P", 0))
-with shared_clr.lock:
-    shared_clr.step_rotations_unlocked(
-        0, 1, bk.MBR_KIND_T, 0,
-        np.array([[1]], np.uint64), np.array([[0]], np.uint64),
-        np.array([0], np.uint8), np.array([1], np.uint8),
-    )
+_nd_c = np.zeros(1, np.int64)
+_pk_c = np.ones(1, np.int16)
+shared_clr.call_native(
+    "batch_step_rotations",
+    1, prod_bk.MBR_KIND_T,
+    np.array([[1]], np.uint64), np.array([[0]], np.uint64),
+    np.array([[1]], np.uint64), np.array([[0]], np.uint64),
+    np.array([0], np.uint8), np.array([1], np.uint8), _fm1,
+    _fx1, _fz1, _nd_c, _pk_c,
+)
 # Verify OOM strong exception safety: if native.clear() returns -2 (MemoryError), Python caches & _busy stay intact.
 real_clr_lib = shared_clr.native._lib
 class _OomClearLib:
@@ -2823,7 +2746,7 @@ finally:
     shared_clr.native._lib = real_clr_lib
 assert not shared_clr._busy and shared_clr._busy_tid == 0
 assert len(shared_clr.frame_trie) == 1 and len(shared_clr.event_ids) == 1
-assert len(shared_clr.node_peak_cache) == 2
+assert shared_clr.native.node_count == 2
 
 inside_clr, release_clr = threading.Event(), threading.Event()
 class _PauseDict(dict):
@@ -2841,10 +2764,13 @@ def child_mid_clear_poisoned():
         lambda: shared_clr.counters(),
         lambda: shared_clr.advance_frame(0, ("U", "H", (0,))),
         lambda: shared_clr.get_or_compile_event((0, "T", 0), lambda: 1),
-        lambda: shared_clr.step_rotations_unlocked(
-            0, 2, bk.MBR_KIND_T, 0,
+        lambda: shared_clr.call_native(
+            "batch_step_rotations",
+            2, prod_bk.MBR_KIND_T,
             np.array([[0]], np.uint64), np.array([[1]], np.uint64),
-            np.array([0], np.uint8), np.array([1], np.uint8),
+            np.array([[0]], np.uint64), np.array([[1]], np.uint64),
+            np.array([0], np.uint8), np.array([1], np.uint8), _fm1,
+            _fx1, _fz1, np.zeros(1, np.int64), np.ones(1, np.int16),
         ),
     ):
         try:
@@ -2857,7 +2783,6 @@ fork_check(child_mid_clear_poisoned)
 release_clr.set()
 t_clr.join(15)
 assert shared_clr.native.node_count == 1
-assert shared_clr.node_peak_cache == {0: 1}
 assert not shared_clr.frame_trie and not shared_clr.event_ids and not shared_clr.event_data
 shared_clr.native.close()
 
@@ -2876,17 +2801,21 @@ t_x, t_z = np.array([[0]], dtype=np.uint64), np.array([[1]], dtype=np.uint64)
 t_k, t_e = np.array([0], dtype=np.uint8), np.array([1], np.uint8)
 stop_stress = threading.Event()
 def _stress_worker():
+    fx_w = np.zeros((1, 1), dtype=np.uint64)
+    fz_w = np.zeros((1, 1), dtype=np.uint64)
+    ccz_gx = np.zeros((3, 1), dtype=np.uint64)
+    ccz_gz = np.array([[1], [2], [4]], dtype=np.uint64)
+    ccz_fm = np.array([1, 2, 4, 3, 5, 6, 7], dtype=np.uint32)
     while not stop_stress.is_set():
         fid = 0
         for j in range(1500):
             fid = stress_store.advance_frame(fid, ("U", "H", (j & 3,)))
             stress_store.get_or_compile_event((fid, "T", 0), lambda jj=j: ("OLD", jj))
-        with stress_store.lock:
-            na, _ = stress_store.step_qturns_unlocked(0, 1, bk.MBR_KIND_SKIP, 0, qt_x, qt_z, qt_k)
-            nb_, _ = stress_store.step_rotations_unlocked(na, 2, bk.MBR_KIND_CCZ, 0, ccz_x, ccz_z, ccz_k, ccz_e)
-            stress_store.step_rotations_unlocked(
-                nb_, 3, bk.MBR_KIND_T, 0, np.array([[1]], np.uint64), np.array([[0]], np.uint64), t_k, t_e
-            )
+        nd_w = np.zeros(1, dtype=np.int64)
+        pk_w = np.ones(1, dtype=np.int16)
+        stress_store.call_native("batch_step_qturns", 1, prod_bk.MBR_KIND_SKIP, qt_x, qt_z, qt_k, fx_w, fz_w, nd_w, pk_w)
+        stress_store.call_native("batch_step_rotations", 2, prod_bk.MBR_KIND_CCZ, ccz_gx, ccz_gz, ccz_x, ccz_z, ccz_k, ccz_e, ccz_fm, fx_w, fz_w, nd_w, pk_w)
+        stress_store.call_native("batch_step_rotations", 3, prod_bk.MBR_KIND_T, np.array([[1]], np.uint64), np.array([[0]], np.uint64), np.array([[1]], np.uint64), np.array([[0]], np.uint64), t_k, t_e, _fm1, fx_w, fz_w, nd_w, pk_w)
         stress_store.clear_inplace()
 
 t_stress = threading.Thread(target=_stress_worker, daemon=True)
@@ -2917,17 +2846,9 @@ try:
                     os.write(w, b"POISONED")
                 else:
                     nc = stress_store.native.node_count
-                    if len(stress_store.node_peak_cache) > nc:
-                        os.write(w, f"STALE_PEAK_LEN:nc={nc},cache={len(stress_store.node_peak_cache)}".encode())
+                    if stress_store.counters()["store_nodes"] != nc:
+                        os.write(w, f"NODE_CNT_MISMATCH:nc={nc}".encode())
                         os._exit(0)
-                    for nid_c, pk_c in list(stress_store.node_peak_cache.items()):
-                        if nid_c < 0 or nid_c >= nc:
-                            os.write(w, f"OOB_PEAK_KEY:nid={nid_c},nc={nc}".encode())
-                            os._exit(0)
-                        nb_i, _, tpk_i = stress_store.native.node_info(nid_c)
-                        if pk_c != min(32767, max(nb_i, tpk_i)):
-                            os.write(w, f"WRONG_CACHED_PEAK:nid={nid_c},cached={pk_c},true={max(nb_i,tpk_i)}".encode())
-                            os._exit(0)
                     frame_vals = set(stress_store.frame_trie.values())
                     for ek, eid_c in list(stress_store.event_ids.items()):
                         if eid_c not in stress_store.event_data or not (1 <= eid_c < stress_store._next_event_id):
@@ -2936,16 +2857,17 @@ try:
                         if ek[0] not in frame_vals:
                             os.write(w, f"DESYNC_FRAME_EVENT:fid={ek[0]}".encode())
                             os._exit(0)
-                    with stress_store.lock:
-                        cur = 0
-                        for step in range(1, 4):
-                            cur, pk = stress_store.step_rotations_unlocked(
-                                cur, 99990 + step, bk.MBR_KIND_T, 0, t_x, t_z, t_k, t_e
-                            )
-                            nb_i, _, tpk_i = stress_store.native.node_info(cur)
-                            if pk != max(nb_i, tpk_i):
-                                os.write(w, f"WRONG_PEAK:node={cur},reported={pk},true={max(nb_i,tpk_i)}".encode())
-                                os._exit(0)
+                    nd_ch = np.zeros(1, dtype=np.int64)
+                    pk_ch = np.ones(1, dtype=np.int16)
+                    for step in range(1, 4):
+                        stress_store.call_native(
+                            "batch_step_rotations",
+                            99990 + step, prod_bk.MBR_KIND_T, t_x, t_z, t_x, t_z, t_k, t_e, _fm1,
+                            _fx1, _fz1, nd_ch, pk_ch,
+                        )
+                        if pk_ch[0] < 1 or nd_ch[0] < 0 or nd_ch[0] >= stress_store.native.node_count:
+                            os.write(w, f"BAD_STEP:node={nd_ch[0]},pk={pk_ch[0]}".encode())
+                            os._exit(0)
                     os.write(w, b"OK")
             except RuntimeError as exc:
                 os.write(w, b"POISONED" if _FORK_POISON_MSG in str(exc) else f"RT:{exc}".encode())
@@ -2972,6 +2894,7 @@ shared_idle.native.close()
 shared_busy.native.close()
 assert bk.BranchState.live_states() == 0
 assert bk.BranchStore.live_stores() == 0
+assert prod_bk.BranchStore.live_stores() == 0
 print("ALL_FORK_OK")
 """
 
@@ -2986,7 +2909,7 @@ def test_t15_fork_safety_idle_and_busy_shared_store() -> None:
         "OMP_NUM_THREADS": "1",
     }
     proc = subprocess.run(
-        [sys.executable, "-B", "-c", _FORK_CHILD, str(_SRC_DIR)],
+        [sys.executable, "-B", "-c", _FORK_CHILD, str(_SRC_DIR), str(_TEST_API_DIR)],
         capture_output=True,
         text=True,
         env=env,
@@ -2998,32 +2921,36 @@ def test_t15_fork_safety_idle_and_busy_shared_store() -> None:
 
 
 def test_t15_strict_cpp_compiler_warnings() -> None:
-    """Verify `magic_kernels.cpp` (including `branch_kernels.hpp`) compiles cleanly with `-Wall -Wextra -Werror`."""
+    """Verify production & test C++ TUs compile cleanly with `-Wall -Wextra -Werror`."""
     cxx = shutil.which("c++")
     assert cxx is not None, "c++ compiler not found"
-    src = _NATIVE_DIR / "magic_kernels.cpp"
-    proc = subprocess.run(
-        [
-            cxx,
-            "-std=c++17",
-            "-O3",
-            "-fPIC",
-            "-fno-strict-aliasing",
-            "-ffp-contract=off",
-            "-g0",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-fsyntax-only",
-            str(src),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
-    assert proc.returncode == 0, f"c++ strict check failed:\n{proc.stderr}"
-    assert proc.stderr.strip() == ""
+    for src, extra in (
+        (_NATIVE_DIR / "magic_kernels.cpp", []),
+        (_TEST_API_DIR / "branch_test_kernels.cpp", [f"-I{_NATIVE_DIR}"]),
+    ):
+        proc = subprocess.run(
+            [
+                cxx,
+                "-std=c++17",
+                "-O3",
+                "-fPIC",
+                "-fno-strict-aliasing",
+                "-ffp-contract=off",
+                "-g0",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                *extra,
+                "-fsyntax-only",
+                str(src),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert proc.returncode == 0, f"c++ strict check failed for {src.name}:\n{proc.stderr}"
+        assert proc.stderr.strip() == "", f"warnings for {src.name}:\n{proc.stderr}"
 
 
 # =============================================================================================
@@ -3292,7 +3219,7 @@ def test_wp6_batch_walk_differential_spill_multiword_and_atomicity() -> None:
             cb = st_b.counters()
             cr = st_r.counters()
             for key in ("store_nodes", "transitions_new", "transitions_hit", "resolve_calls", "splits",
-                        "meas_definite", "meas_absorbed", "meas_forked", "branches_hist"):
+                        "meas_definite", "meas_absorbed", "meas_forked"):
                 assert cb[key] == cr[key], f"bsz={bsz} key={key}: {cb[key]} != {cr[key]}"
         finally:
             st_b.close()
@@ -3489,7 +3416,7 @@ nodes = np.zeros(4, np.int64)
 peaks = np.ones(4, np.int16)
 
 t = threading.Thread(
-    target=lambda: shared.batch_step_rotations(1, bk.MBR_KIND_T, gx, gz, gx, gz, gk, ge, fm, fx, fz, nodes, peaks)
+    target=lambda: shared.call_native("batch_step_rotations", 1, bk.MBR_KIND_T, gx, gz, gx, gz, gk, ge, fm, fx, fz, nodes, peaks)
 )
 t.start()
 assert inside.wait(15)
@@ -3503,11 +3430,11 @@ if pid == 0:
         for fn in (
             lambda: shared.node_count_unlocked(),
             lambda: shared.counters_unlocked(),
-            lambda: shared.batch_step_rotations(2, bk.MBR_KIND_T, gx, gz, gx, gz, gk, ge, fm, fx.copy(), fz.copy(), nodes.copy(), peaks.copy()),
-            lambda: shared.batch_step_qturns(3, bk.MBR_KIND_SKIP, gx, gz, gk, fx.copy(), fz.copy(), nodes.copy(), peaks.copy()),
-            lambda: shared.batch_step_meas(4, bk.MBR_KIND_MEAS, np.array([0], np.uint64), np.array([1], np.uint64), 0, np.zeros(4), fx.copy(), fz.copy(), nodes.copy(), peaks.copy(), log_mass=np.zeros(4)),
-            lambda: shared.batch_step_peek(5, np.array([0], np.uint64), np.array([1], np.uint64), 0, fx, fz, nodes, np.zeros(4)),
-            lambda: shared.batch_step_postselect(6, np.array([0], np.uint64), np.array([1], np.uint64), 0, np.zeros(4, np.uint8), fx.copy(), fz.copy(), nodes.copy(), peaks.copy(), np.zeros(4)),
+            lambda: shared.call_native("batch_step_rotations", 2, bk.MBR_KIND_T, gx, gz, gx, gz, gk, ge, fm, fx.copy(), fz.copy(), nodes.copy(), peaks.copy()),
+            lambda: shared.call_native("batch_step_qturns", 3, bk.MBR_KIND_SKIP, gx, gz, gk, fx.copy(), fz.copy(), nodes.copy(), peaks.copy()),
+            lambda: shared.call_native("batch_step_meas", 4, bk.MBR_KIND_MEAS, np.array([0], np.uint64), np.array([1], np.uint64), 0, np.zeros(4), fx.copy(), fz.copy(), nodes.copy(), peaks.copy(), log_mass=np.zeros(4)),
+            lambda: shared.call_native("batch_step_peek", 5, np.array([0], np.uint64), np.array([1], np.uint64), 0, fx, fz, nodes, np.zeros(4)),
+            lambda: shared.call_native("batch_step_postselect", 6, np.array([0], np.uint64), np.array([1], np.uint64), 0, np.zeros(4, np.uint8), fx.copy(), fz.copy(), nodes.copy(), peaks.copy(), np.zeros(4)),
         ):
             try:
                 fn()
@@ -3518,7 +3445,7 @@ if pid == 0:
         fresh = _SharedBranchStore(5)
         fnodes = np.zeros(4, np.int64)
         fpeaks = np.ones(4, np.int16)
-        fresh.batch_step_rotations(1, bk.MBR_KIND_T, gx, gz, gx, gz, gk, ge, fm, fx, fz, fnodes, fpeaks)
+        fresh.call_native("batch_step_rotations", 1, bk.MBR_KIND_T, gx, gz, gx, gz, gk, ge, fm, fx, fz, fnodes, fpeaks)
         assert np.all(fnodes == 1) and fresh.node_count_unlocked() == 2
         fresh.native.close()
         os.write(w, b"OK")
@@ -3565,19 +3492,22 @@ def test_wp6_shared_store_batch_step_threads_and_fork() -> None:
                 qx = np.array([[1]], np.uint64)
                 qz = np.array([[1]], np.uint64)
                 qk = np.array([1], np.uint8)
-                shared.batch_step_qturns(1, bk.MBR_KIND_SKIP, qx, qz, qk, fx, fz, nodes, peaks)
+                shared.call_native("batch_step_qturns", 1, bk.MBR_KIND_SKIP, qx, qz, qk, fx, fz, nodes, peaks)
                 tx = np.array([[0]], np.uint64)
                 tz = np.array([[1]], np.uint64)
-                shared.batch_step_rotations(
+                shared.call_native(
+                    "batch_step_rotations",
                     2, bk.MBR_KIND_T, tx, tz, tx, tz, np.array([0], np.uint8), np.array([1], np.uint8),
                     np.array([1], np.uint32), fx, fz, nodes, peaks,
                 )
-                shared.batch_step_peek(3, np.array([0], np.uint64), np.array([1], np.uint64), 0, fx, fz, nodes, p1)
-                shared.batch_step_meas(
+                shared.call_native("batch_step_peek", 3, np.array([0], np.uint64), np.array([1], np.uint64), 0, fx, fz, nodes, p1)
+                shared.call_native(
+                    "batch_step_meas",
                     4, bk.MBR_KIND_MEAS, np.array([0], np.uint64), np.array([1], np.uint64), 0,
                     u, fx, fz, nodes, peaks, log_mass=lm, out_true_m=tm,
                 )
-                fail = shared.batch_step_postselect(
+                fail = shared.call_native(
+                    "batch_step_postselect",
                     5, np.array([0], np.uint64), np.array([1 << 5], np.uint64), 0,
                     np.zeros(8, np.uint8), fx, fz, nodes, peaks, lm,
                 )
@@ -3904,9 +3834,9 @@ def test_v10_wrapper_copy_pickle_and_batch_toctou_single_read(
     import copy as _copy
     import pickle as _pickle
 
-    # 1. BranchState and BranchStore refuse copy.copy, copy.deepcopy, and pickle.dumps.
-    with bk.BranchState.zero(2) as st_s, bk.BranchStore(2) as st_b:
-        for obj in (st_s, st_b):
+    # 1. BranchState and BranchStore (prod + test) refuse copy.copy, copy.deepcopy, and pickle.dumps.
+    with bk.BranchState.zero(2) as st_s, bk.BranchStore(2) as st_b, _prod_bk.BranchStore(2) as st_p:
+        for obj in (st_s, st_b, st_p):
             with pytest.raises(TypeError):
                 _copy.copy(obj)
             with pytest.raises(TypeError):
@@ -3918,12 +3848,12 @@ def test_v10_wrapper_copy_pickle_and_batch_toctou_single_read(
             assert st_s2.canonical_key() == st_s.canonical_key()
 
     # 2. Stubbed failing branch_abi_ok stops BranchStore construction with RuntimeError naming the switch.
-    monkeypatch.setattr(bk, "branch_abi_ok", lambda: False)
+    monkeypatch.setattr(_prod_bk, "branch_abi_ok", lambda: False)
     with pytest.raises(RuntimeError, match="STIMSIDE_MAGICSIDE_ENGINE"):
-        bk.BranchStore(1)
-    monkeypatch.setattr(bk, "branch_abi_ok", lambda: (_ for _ in ()).throw(RuntimeError("bad abi")))
+        _prod_bk.BranchStore(1)
+    monkeypatch.setattr(_prod_bk, "branch_abi_ok", lambda: (_ for _ in ()).throw(RuntimeError("bad abi")))
     with pytest.raises(RuntimeError, match="STIMSIDE_MAGICSIDE_ENGINE"):
-        bk.BranchStore(1)
+        _prod_bk.BranchStore(1)
     monkeypatch.undo()
 
     # 3. F3 TOCTOU stress: concurrent mutation of sel_mask/uniforms/desired_bits during GIL-released batch calls.

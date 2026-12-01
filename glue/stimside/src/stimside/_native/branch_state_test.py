@@ -32,13 +32,26 @@ import numpy as np
 import pytest
 
 from stimside._magic.phase_qfe import PhaseQFEComponent
-from stimside._native import branch_kernels as bk
+from stimside._native import branch_kernels as _prod_bk
 from stimside._native import magic_engine as me
 from stimside._native import magic_kernels as mk
 
-_NATIVE = Path(bk.__file__).resolve().parent
+_NATIVE = Path(_prod_bk.__file__).resolve().parent
 _PKG_ROOT = _NATIVE.parents[2]
+_TEST_API_DIR = _PKG_ROOT / "test_data" / "branch_test_api"
 _BQFE_REF_PATH = _PKG_ROOT / "test_data" / "branch_oracle" / "bqfe.py"
+
+
+def _load_bth() -> Any:
+    spec = importlib.util.spec_from_file_location("_stimside_bth", _TEST_API_DIR / "branch_test_helpers.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_bth = _load_bth()
+bk = _bth.load_test_api()
 _SCALARS = {
     "size_t": ctypes.c_size_t,
     "uint8_t": ctypes.c_uint8,
@@ -50,112 +63,17 @@ _SCALARS = {
     "int64_t": ctypes.c_int64,
 }
 
-
-# ---------------------------------------------------------------------------------------------
-# Shared helpers (dense Pauli/quarter-turn/projector algebra & bit-word conversion)
-# ---------------------------------------------------------------------------------------------
-
-
-def _nw(n: int) -> int:
-    return (n + 63) // 64
-
-
-def _tail_mask_py(n: int) -> int:
-    rem = n & 63
-    return (1 << 64) - 1 if rem == 0 else (1 << rem) - 1
-
-
-def _int_to_words(val: int, nw: int) -> np.ndarray:
-    out = np.zeros(nw, dtype=np.uint64)
-    for w in range(nw):
-        out[w] = np.uint64((val >> (64 * w)) & 0xFFFFFFFFFFFFFFFF)
-    return out
-
-
-def _words_to_int(words: np.ndarray) -> int:
-    val = 0
-    for w in range(len(words) - 1, -1, -1):
-        val = (val << 64) | int(words[w])
-    return val
-
-
-def _herm_kappa(x_int: int, z_int: int, negative: bool = False) -> int:
-    return ((x_int & z_int).bit_count() + (2 if negative else 0)) & 3
-
-
-def _rand_pauli_int(rng: np.random.Generator, n: int, *, hermitian: bool = True) -> tuple[int, int, int]:
-    nw = _nw(n)
-    x_int = 0
-    z_int = 0
-    for w in range(nw):
-        xw = int(rng.integers(0, 1 << 64, dtype=np.uint64))
-        zw = int(rng.integers(0, 1 << 64, dtype=np.uint64))
-        if w == nw - 1:
-            tm = _tail_mask_py(n)
-            xw &= tm
-            zw &= tm
-        x_int |= xw << (64 * w)
-        z_int |= zw << (64 * w)
-    if hermitian:
-        k = _herm_kappa(x_int, z_int, bool(rng.integers(0, 2)))
-    else:
-        k = int(rng.integers(0, 4))
-    return x_int, z_int, k
-
-
-def _dense_apply_pauli(vec: np.ndarray, n: int, x_int: int, z_int: int, kappa: int) -> np.ndarray:
-    """Apply i^kappa X(x) Z(z) (Z acts first) to a little-endian (2^n,) complex128 vector."""
-    idx = np.arange(1 << n, dtype=np.uint64)
-    # Z(z) acts first on basis |b>, then X(x) maps |b> -> |b ^ x>.
-    # So output[b ^ x] = i^kappa * (-1)^(popcount(b & z)) * input[b],
-    # i.e. output[c] = i^kappa * (-1)^(popcount((c ^ x) & z)) * input[c ^ x].
-    src = idx ^ np.uint64(x_int)
-    zb = src & np.uint64(z_int)
-    parity = np.zeros(1 << n, dtype=np.uint64)
-    tmp = zb.copy()
-    while np.any(tmp):
-        parity ^= tmp & np.uint64(1)
-        tmp >>= np.uint64(1)
-    sign = np.where(parity == 0, 1.0, -1.0)
-    phase = (1.0, 1.0j, -1.0, -1.0j)[kappa & 3]
-    return (phase * sign) * vec[src]
-
-
-def _dense_apply_qturn(vec: np.ndarray, n: int, x_int: int, z_int: int, kappa: int) -> np.ndarray:
-    """Apply exp(+i*pi*P/4) = (I + iP) / sqrt(2)."""
-    p_vec = _dense_apply_pauli(vec, n, x_int, z_int, kappa)
-    return (vec + 1.0j * p_vec) * np.sqrt(0.5)
-
-
-def _dense_apply_project(
-    vec: np.ndarray, n: int, x_int: int, z_int: int, kappa: int, m: int
-) -> np.ndarray:
-    """Apply (I + (-1)^m P) / 2."""
-    p_vec = _dense_apply_pauli(vec, n, x_int, z_int, kappa)
-    return 0.5 * (vec + (1.0 if m == 0 else -1.0) * p_vec)
-
-
-def _make_random_state(
-    rng: np.random.Generator, n: int, steps: int | None = None
-) -> tuple[bk.BranchState, complex, np.ndarray]:
-    """Build a random stabilizer state on `n <= 8` qubits with parallel exact dense vector."""
-    st = bk.BranchState.zero(n)
-    w = 1.0 + 0.0j
-    vec = np.zeros(1 << n, dtype=np.complex128)
-    vec[0] = 1.0
-    nw = _nw(n)
-    n_steps = int(rng.integers(1, 3 * n + 4)) if steps is None else steps
-    for _ in range(n_steps):
-        xi, zi, k = _rand_pauli_int(rng, n, hermitian=True)
-        xw = _int_to_words(xi, nw)
-        zw = _int_to_words(zi, nw)
-        if rng.random() < 0.75:
-            w *= st.qturn(xw, zw, k)
-            vec = _dense_apply_qturn(vec, n, xi, zi, k)
-        else:
-            w *= st.pauli(xw, zw, k)
-            vec = _dense_apply_pauli(vec, n, xi, zi, k)
-    return st, w, vec
+_nw = _bth.nw
+_tail_mask_py = _bth.tail_mask
+_int_to_words = _bth.int_to_words
+_words_to_int = _bth.words_to_int
+_herm_kappa = _bth.herm_kappa
+_rand_pauli_int = _bth.rand_pauli_int
+_dense_apply_pauli = _bth.dense_apply_pauli
+_dense_apply_qturn = _bth.dense_apply_qturn
+_dense_apply_project = _bth.dense_apply_project
+_make_random_state = _bth.make_random_state
+_bqfe_canonical_key = _bth.bqfe_key_bytes
 
 
 def _gf2_rank(rows: list[int]) -> int:
@@ -173,27 +91,6 @@ def _gf2_rank(rows: list[int]) -> int:
     return len(basis)
 
 
-def _bqfe_canonical_key(q: Any) -> bytes:
-    n, d = q.n, len(q.cols)
-    nw = max(1, (n + 63) // 64)
-    n_tri = (d * (d - 1)) // 2 if d >= 2 else 0
-    gbuf = bytearray((n_tri + 7) // 8)
-    bit = 0
-    for j in range(d):
-        gj = q.gam[j]
-        for k in range(j + 1, d):
-            if (gj >> k) & 1:
-                gbuf[bit >> 3] |= 1 << (bit & 7)
-            bit += 1
-    return (
-        struct.pack("<II", n, d)
-        + q.h.to_bytes(nw * 8, "little")
-        + b"".join(c.to_bytes(nw * 8, "little") for c in q.cols)
-        + bytes(q.ell)
-        + bytes(gbuf)
-    )
-
-
 def _load_bqfe_ref() -> Any:
     if not _BQFE_REF_PATH.is_file():
         pytest.skip(f"Reference prototype not present: {_BQFE_REF_PATH}")
@@ -209,8 +106,8 @@ def _load_bqfe_ref() -> Any:
 # ---------------------------------------------------------------------------------------------
 
 
-def _hpp_prototypes() -> dict[str, tuple[str, list[str]]]:
-    src = (_NATIVE / "branch_kernels.hpp").read_text()
+def _extern_c_prototypes(path: Path) -> dict[str, tuple[str, list[str]]]:
+    src = path.read_text()
     body = src[src.index('extern "C" {'):]
     out: dict[str, tuple[str, list[str]]] = {}
     for m in re.finditer(r"^([\w\*]+)\s+(\w+)\(([^)]*)\)\s*\{", body, re.MULTILINE):
@@ -224,45 +121,58 @@ def _hpp_prototypes() -> dict[str, tuple[str, list[str]]]:
 
 
 def test_abi_specs_match_hpp_prototypes_and_symbol_isolation() -> None:
-    protos = _hpp_prototypes()
-    assert {n for n, _, _ in bk._SPECS} == set(protos)
-    assert len(protos) == 48
-    assert all(n.startswith("mbr_") for n in protos)
+    prod_protos = _extern_c_prototypes(_NATIVE / "branch_kernels.hpp")
+    test_protos = _extern_c_prototypes(_TEST_API_DIR / "branch_test_kernels.cpp")
+    prod_names = {n for n, _, _ in _prod_bk._SPECS}
+    test_names = {n for n, _, _ in bk._TEST_SPECS}
+    assert prod_names == set(prod_protos) and prod_names
+    assert test_names == set(test_protos) and test_names
+    assert prod_names.isdisjoint(test_names)
+    assert all(n.startswith("mbr_") for n in prod_names | test_names)
     assert not any(n.startswith("mbr_") for n, _, _ in mk._SPECS)
     assert not any(n.startswith("mbr_") for n, _, _ in me._SPECS)
-    assert not any(n.startswith("magic_") or n.startswith("mbe_") for n, _, _ in bk._SPECS)
+    assert not any(n.startswith("magic_") or n.startswith("mbe_") for n, _, _ in _prod_bk._SPECS)
 
-    lib = bk.get_branch_kernels_lib()
-    assert lib.mbr_abi_v1() == 1
-    assert bk.branch_abi_ok() is True
+    prod_lib = _prod_bk.get_branch_kernels_lib()
+    assert prod_lib.mbr_abi_v2() == 1
+    assert _prod_bk.branch_abi_ok() is True
+    # Test-only exports must NOT be present in production libmagic_kernels.so.
+    for name in test_names:
+        assert not hasattr(prod_lib, name), f"test-only symbol leaked into production .so: {name}"
+
+    test_lib = bk.get_branch_test_lib()
+    assert test_lib.mbr_abi_v2() == 1
 
     n_ptr = 0
-    for name, (ret, params) in protos.items():
-        fn = getattr(lib, name)
-        assert len(fn.argtypes) == len(params), name
-        for i, (ctype, bound) in enumerate(zip(params, fn.argtypes)):
-            if ctype.endswith("*"):
-                n_ptr += 1
-                assert bound is ctypes.c_void_p, f"{name}[{i}] {ctype} bound as {bound}"
-            else:
-                assert bound is _SCALARS[ctype], f"{name}[{i}] {ctype} bound as {bound}"
-        want = None if ret == "void" else ctypes.c_void_p if ret == "void*" else _SCALARS[ret]
-        assert fn.restype is want, f"{name} restype"
+    for lib_obj, protos in ((prod_lib, prod_protos), (test_lib, {**prod_protos, **test_protos})):
+        for name, (ret, params) in protos.items():
+            fn = getattr(lib_obj, name)
+            assert len(fn.argtypes) == len(params), name
+            for i, (ctype, bound) in enumerate(zip(params, fn.argtypes)):
+                if ctype.endswith("*"):
+                    n_ptr += 1
+                    assert bound is ctypes.c_void_p, f"{name}[{i}] {ctype} bound as {bound}"
+                else:
+                    assert bound is _SCALARS[ctype], f"{name}[{i}] {ctype} bound as {bound}"
+            want = None if ret == "void" else ctypes.c_void_p if ret == "void*" else _SCALARS[ret]
+            assert fn.restype is want, f"{name} restype"
     assert n_ptr >= 40
 
 
 def test_status_code_exception_mapping() -> None:
-    bk._check_rc(bk.MBR_OK, "op")
+    _prod_bk._check_rc(_prod_bk.MBR_OK, "op")
     with pytest.raises(ValueError, match="rc=-1"):
-        bk._check_rc(bk.MBR_ERR_INVALID_ARG, "op")
+        _prod_bk._check_rc(_prod_bk.MBR_ERR_INVALID_ARG, "op")
     with pytest.raises(MemoryError, match="rc=-2"):
-        bk._check_rc(bk.MBR_ERR_OOM, "op")
+        _prod_bk._check_rc(_prod_bk.MBR_ERR_OOM, "op")
     with pytest.raises(FloatingPointError, match="rc=-3"):
-        bk._check_rc(bk.MBR_ERR_FLOAT_DRIFT, "op")
-    with pytest.raises(bk.BranchBudgetError, match="rc=-4"):
-        bk._check_rc(bk.MBR_ERR_BUDGET, "op")
+        _prod_bk._check_rc(_prod_bk.MBR_ERR_FLOAT_DRIFT, "op")
+    with pytest.raises(_prod_bk.BranchBudgetError, match="rc=-4"):
+        _prod_bk._check_rc(_prod_bk.MBR_ERR_BUDGET, "op")
+    with pytest.raises(_prod_bk.BranchWorkBudgetError, match="rc=-5"):
+        _prod_bk._check_rc(_prod_bk.MBR_ERR_WORK_BUDGET, "op")
     with pytest.raises(RuntimeError, match="-99"):
-        bk._check_rc(-99, "op")
+        _prod_bk._check_rc(-99, "op")
 
 
 def test_packaging_explicit_header_and_no_globs() -> None:
@@ -282,19 +192,20 @@ def test_loading_up_to_date_library_never_compiles(monkeypatch: pytest.MonkeyPat
         raise AssertionError("unexpected compile")
 
     monkeypatch.setattr(subprocess, "run", no_compile)
-    monkeypatch.setattr(bk, "_LIB_INSTANCE", None)
-    lib = bk.get_branch_kernels_lib()
-    assert lib.mbr_abi_v1() == 1 and bk.get_branch_kernels_lib() is lib
+    monkeypatch.setattr(_prod_bk, "_LIB_INSTANCE", None)
+    lib = _prod_bk.get_branch_kernels_lib()
+    assert lib.mbr_abi_v2() == 1 and _prod_bk.get_branch_kernels_lib() is lib
 
 
 _STALE_CODE = (
     "import sys; sys.path.insert(0, sys.argv[1])\n"
     "from stimside._native import branch_kernels as bk\n"
     "lib = bk.get_branch_kernels_lib()\n"
-    "print('OK', lib.mbr_abi_v1(), bk.branch_abi_ok())\n"
+    "print('OK', lib.mbr_abi_v2(), bk.branch_abi_ok())\n"
 )
 
 
+@pytest.mark.slow
 def test_stale_library_without_branch_symbols_is_rebuilt_on_first_use(tmp_path: Path) -> None:
     site = tmp_path / "site-packages"
     keep = shutil.ignore_patterns("__pycache__", "*.so", "*_test.py", "*.build_id")
@@ -309,7 +220,7 @@ def test_stale_library_without_branch_symbols_is_rebuilt_on_first_use(tmp_path: 
     stub.write_text('extern "C" {\n' + body + "}\n")
     so = native / "libmagic_kernels.so"
     subprocess.run(["c++", "-shared", "-fPIC", str(stub), "-o", str(so)], check=True)
-    assert not hasattr(ctypes.CDLL(str(so)), "mbr_abi_v1")
+    assert not hasattr(ctypes.CDLL(str(so)), "mbr_abi_v2")
     env = {
         **os.environ,
         "STIMSIDE_PORTABLE_BUILD": "1",
@@ -765,7 +676,7 @@ def test_bug_traps_definite_triangle_popcount_mod4_and_noncanon_overlap() -> Non
 
 
 def test_hostile_c_abi_inputs_return_invalid_arg() -> None:
-    lib = bk.get_branch_kernels_lib()
+    lib = bk.get_branch_test_lib()
     live0 = int(lib.mbr_live_states())
     out_h = ctypes.c_void_p()
     out_ri = (ctypes.c_double * 2)()
@@ -914,8 +825,10 @@ def test_hostile_c_abi_inputs_return_invalid_arg() -> None:
 
 _OVERFLOW_SUBPROCESS = r"""
 import ctypes, sys
-from stimside._native import branch_kernels as bk
-lib = bk.get_branch_kernels_lib()
+sys.path.insert(0, sys.argv[1])
+import branch_test_helpers as _bth
+bk = _bth.load_test_api()
+lib = bk.get_branch_test_lib()
 out_h = ctypes.c_void_p()
 for huge in (1 << 60, 1 << 62, 1 << 63, (1 << 64) - 1, (1 << 31)):
     rc1 = lib.mbr_state_create_zero(huge, ctypes.addressof(out_h))
@@ -927,9 +840,10 @@ print("OK")
 
 
 def test_overflow_sizes_rejected_cleanly_in_subprocess() -> None:
+    bk.get_branch_test_lib()
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": str(_PKG_ROOT / "src")}
     res = subprocess.run(
-        [sys.executable, "-B", "-c", _OVERFLOW_SUBPROCESS],
+        [sys.executable, "-B", "-c", _OVERFLOW_SUBPROCESS, str(_TEST_API_DIR)],
         capture_output=True,
         text=True,
         env=env,
@@ -1058,7 +972,7 @@ def test_python_wrapper_input_validation_and_noncontiguous_memoryview() -> None:
     u64_unaligned[0] = 1
     assert u64_unaligned.flags.c_contiguous and not u64_unaligned.flags.aligned
     assert u64_unaligned.ctypes.data % 8 == 1
-    out_u64 = bk._as_u64_words(u64_unaligned, 1, "h_words")
+    out_u64 = _prod_bk._as_u64_words(u64_unaligned, 1, "h_words")
     assert out_u64.flags.c_contiguous and out_u64.flags.aligned and out_u64.ctypes.data % 8 == 0
     assert int(out_u64[0]) == 1
 
@@ -1066,7 +980,7 @@ def test_python_wrapper_input_validation_and_noncontiguous_memoryview() -> None:
     i32_unaligned[0] = 0
     assert i32_unaligned.flags.c_contiguous and not i32_unaligned.flags.aligned
     assert i32_unaligned.ctypes.data % 4 == 1
-    out_i32 = bk._as_contiguous(i32_unaligned, np.int32, (1,), "pivots")
+    out_i32 = _prod_bk._as_contiguous(i32_unaligned, np.int32, (1,), "pivots")
     assert out_i32.flags.c_contiguous and out_i32.flags.aligned and out_i32.ctypes.data % 4 == 0
     assert int(out_i32[0]) == 0
 

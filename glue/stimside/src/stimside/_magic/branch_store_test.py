@@ -32,116 +32,36 @@ import pytest
 import stim
 
 from stimside._magic.channels import compile_clifford_factors, compile_pauli_product
-from stimside._native import branch_kernels as bk
 from stimside.util.reference_chp import ReferenceCHPTableau
 
-_OMEGA = complex(math.sqrt(0.5), math.sqrt(0.5))
-_OMEGA_P = tuple(_OMEGA**k for k in range(8))
+_PKG_ROOT = Path(__file__).resolve().parents[3]
 
 
-def _nw(n: int) -> int:
-    return (n + 63) // 64
+def _load_bth() -> Any:
+    spec = importlib.util.spec_from_file_location(
+        "_stimside_bth", _PKG_ROOT / "test_data" / "branch_test_api" / "branch_test_helpers.py"
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
-def _int_to_words(val: int, nw: int) -> np.ndarray:
-    out = np.zeros(nw, dtype=np.uint64)
-    for w in range(nw):
-        out[w] = np.uint64((val >> (64 * w)) & 0xFFFFFFFFFFFFFFFF)
-    return out
-
-
-def _words_to_int(words: np.ndarray) -> int:
-    val = 0
-    for w in range(len(words) - 1, -1, -1):
-        val = (val << 64) | int(words[w])
-    return val
-
-
-def _herm_kappa(x_int: int, z_int: int, neg: bool = False) -> int:
-    return ((x_int & z_int).bit_count() + (2 if neg else 0)) & 3
-
-
-def _anti_words(x1: np.ndarray, z1: np.ndarray, x2: np.ndarray, z2: np.ndarray) -> int:
-    acc = int(np.bitwise_xor.reduce((x1 & z2) ^ (z1 & x2)))
-    return acc.bit_count() & 1
-
-
-def _dense_apply_pauli(vec: np.ndarray, n: int, x_int: int, z_int: int, kappa: int) -> np.ndarray:
-    idx = np.arange(1 << n, dtype=np.uint64)
-    src = idx ^ np.uint64(x_int)
-    zb = src & np.uint64(z_int)
-    par = np.bitwise_count(zb) & np.uint64(1)
-    sign = np.where(par == 0, 1.0, -1.0)
-    phase = (1.0, 1.0j, -1.0, -1.0j)[kappa & 3]
-    return (phase * sign) * vec[src]
-
-
-def _dense_project(vec: np.ndarray, n: int, x_int: int, z_int: int, kappa: int, m: int) -> tuple[float, np.ndarray]:
-    pv = _dense_apply_pauli(vec, n, x_int, z_int, kappa)
-    proj = 0.5 * (vec + (1.0 if m == 0 else -1.0) * pv)
-    p = float(np.real(np.vdot(proj, proj)))
-    return p, (proj / math.sqrt(p) if p > 1e-15 else np.zeros_like(vec))
-
-
-def _phase_aligned_diff(a: np.ndarray, b: np.ndarray) -> float:
-    ov = np.vdot(b, a)
-    if abs(ov) > 1e-15:
-        b = b * (ov / abs(ov))
-    return float(np.max(np.abs(a - b)))
-
-
-def _make_basis_state(n: int, bits: int) -> bk.BranchState:
-    st = bk.BranchState.zero(n)
-    if bits:
-        st.pauli(_int_to_words(bits, _nw(n)), np.zeros(_nw(n), dtype=np.uint64), 0)
-    st.canon()
-    return st
-
-
-def _make_bell_phi_plus(n: int, q0: int = 0, q1: int = 1) -> bk.BranchState:
-    """Build |Phi+> on (q0, q1) and |0> elsewhere."""
-    nw = _nw(n)
-    st = bk.BranchState.zero(n)
-    wq0 = _int_to_words(1 << q0, nw)
-    wq1 = _int_to_words(1 << q1, nw)
-    z0 = np.zeros(nw, dtype=np.uint64)
-    # H on q0 via R(-Y)
-    st.qturn(wq0, wq0, 3)
-    # CX(q0 -> q1) via R(+Z_q0 X_q1) R(-Z_q0) R(-X_q1)
-    st.qturn(wq1, wq0, 0)
-    st.qturn(z0, wq0, 2)
-    st.qturn(wq1, z0, 2)
-    st.canon()
-    return st
-
-
-def _load_xmem_t_builder() -> Any:
-    cand = Path(__file__).resolve().parents[3] / "benchmarks" / "_circuits.py"
-    if cand.is_file():
-        spec = importlib.util.spec_from_file_location("_bench_circuits_wp3", cand)
-        if spec is not None and spec.loader is not None:
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            return mod.xmem_t
-
-    def _inline_xmem_t(k: int, distance: int = 3, rounds: int = 3, p: float = 0.0) -> stim.Circuit:
-        base = stim.Circuit.generated(
-            "surface_code:rotated_memory_x",
-            distance=distance,
-            rounds=rounds,
-            after_clifford_depolarization=p,
-        ).flattened()
-        data = sorted({t.value for i in base if i.name == "MX" for t in i.targets_copy()})
-        c, done = stim.Circuit(), False
-        for inst in base:
-            c.append(inst)
-            if inst.name == "TICK" and not done:
-                if k:
-                    c.append("I", data[:k], tag="T")
-                done = True
-        return c
-
-    return _inline_xmem_t
+_bth = _load_bth()
+bk = _bth.load_test_api()
+_OMEGA = _bth.OMEGA
+_OMEGA_P = _bth.OMEGA_P
+_nw = _bth.nw
+_int_to_words = _bth.int_to_words
+_words_to_int = _bth.words_to_int
+_herm_kappa = _bth.herm_kappa
+_anti_words = _bth.anti_words
+_dense_apply_pauli = _bth.dense_apply_pauli
+_dense_project = _bth.dense_project_norm
+_phase_aligned_diff = _bth.phase_aligned_diff
+_make_basis_state = _bth.make_basis_state
+_make_bell_phi_plus = _bth.make_bell_phi_plus
+_load_xmem_t_builder = _bth.load_xmem_t_builder
 
 
 def _run_stim_circuit_shots(
@@ -718,7 +638,7 @@ def test_store_cap_clear_and_f5_determinism() -> None:
         assert after["transitions_new"] == before_new
         assert after["resolve_calls"] == before_res
         assert after["subcache_misses"] == before_sub_m
-        assert after["branches_hist"] == {1: 1}
+        assert "branches_hist" not in after
     finally:
         store_capped.close()
 
@@ -765,7 +685,7 @@ def test_wp3_hostile_inputs_and_closed_store_guards() -> None:
                     store.node_from_branches(bad_w, [st0])
 
         # Direct C ABI mul_within overflow guards return MBR_ERR_INVALID_ARG (-1) before looping.
-        lib = bk.get_branch_kernels_lib()
+        lib = bk.get_branch_test_lib()
         huge = (1 << 62) + 7
         dummy_u64 = np.zeros(1, dtype=np.uint64)
         dummy_u8 = np.zeros(1, dtype=np.uint8)
@@ -1076,7 +996,7 @@ def test_all_8_transition_kinds_section7_counters_multiword_and_leaks() -> None:
         assert cnt["subcache_misses"] >= 1
         assert cnt["meas_definite"] >= 1
         assert cnt["meas_absorbed"] + cnt["meas_forked"] >= 1
-        assert sum(cnt["branches_hist"].values()) == cnt["store_nodes"]
+        assert "branches_hist" not in cnt
 
     # Multi-word store smoke test at n = 65 and n = 130 (rotations, qturns, absorption, clear).
     for n_big in (65, 130):

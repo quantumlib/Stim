@@ -33,132 +33,35 @@ import stim
 
 from stimside._magic.channels import compile_clifford_factors, compile_pauli_product
 from stimside._magic.gates import DECOMP_1Q, DECOMP_2Q
-from stimside._native import branch_kernels as bk
 from stimside.util.reference_chp import ReferenceCHPTableau
 
-_MAGIC_REF_DIR = Path(__file__).resolve().parents[3] / "test_data" / "branch_oracle"
-_OMEGA = complex(math.sqrt(0.5), math.sqrt(0.5))
-_OMEGA_P = tuple(_OMEGA**k for k in range(8))
+_TEST_API_DIR = Path(__file__).resolve().parents[3] / "test_data" / "branch_test_api"
+if str(_TEST_API_DIR) not in sys.path:
+    sys.path.insert(0, str(_TEST_API_DIR))
+import branch_test_helpers as _bth  # type: ignore[import-not-found]
 
-
-# ---------------------------------------------------------------------------------------------
-# Shared Pauli / Dense Oracle Helpers (Little-Endian Qubit 0 = LSB)
-# ---------------------------------------------------------------------------------------------
-
-
-def _nw(n: int) -> int:
-    return (n + 63) // 64
-
-
-def _tail_mask(n: int) -> int:
-    rem = n & 63
-    return (1 << 64) - 1 if rem == 0 else (1 << rem) - 1
-
-
-def _int_to_words(val: int, nw: int) -> np.ndarray:
-    out = np.zeros(nw, dtype=np.uint64)
-    for w in range(nw):
-        out[w] = np.uint64((val >> (64 * w)) & 0xFFFFFFFFFFFFFFFF)
-    return out
-
-
-def _words_to_int(words: np.ndarray) -> int:
-    val = 0
-    for w in range(len(words) - 1, -1, -1):
-        val = (val << 64) | int(words[w])
-    return val
-
-
-def _herm_kappa(x_int: int, z_int: int, neg: bool = False, *, negate: bool | None = None) -> int:
-    is_neg = neg if negate is None else negate
-    return ((x_int & z_int).bit_count() + (2 if is_neg else 0)) & 3
-
-
-def _anti_words(x1: np.ndarray, z1: np.ndarray, x2: np.ndarray, z2: np.ndarray) -> int:
-    acc = int(np.bitwise_xor.reduce((x1 & z2) ^ (z1 & x2)))
-    return acc.bit_count() & 1
-
-
-def _anti_int(x1: int, z1: int, x2: int, z2: int) -> int:
-    return ((x1 & z2) ^ (z1 & x2)).bit_count() & 1
-
-
-def _dense_apply_pauli(vec: np.ndarray, n: int, x_int: int, z_int: int, kappa: int) -> np.ndarray:
-    idx = np.arange(1 << n, dtype=np.uint64)
-    src = idx ^ np.uint64(x_int)
-    zb = src & np.uint64(z_int)
-    par = np.bitwise_count(zb) & np.uint64(1)
-    sign = np.where(par == 0, 1.0, -1.0)
-    phase = (1.0, 1.0j, -1.0, -1.0j)[kappa & 3]
-    return (phase * sign) * vec[src]
-
-
-def _dense_apply_qturn(vec: np.ndarray, n: int, x_int: int, z_int: int, kappa: int) -> np.ndarray:
-    return (vec + 1.0j * _dense_apply_pauli(vec, n, x_int, z_int, kappa)) * math.sqrt(0.5)
-
-
-def _dense_apply_turn(
-    vec: np.ndarray, n: int, x_int: int, z_int: int, kappa: int, e: int
-) -> np.ndarray:
-    we = _OMEGA_P[e & 7]
-    pv = _dense_apply_pauli(vec, n, x_int, z_int, kappa)
-    return 0.5 * (1.0 + we) * vec + 0.5 * (1.0 - we) * pv
-
-
-def _dense_apply_clifford_gate(
-    vec: np.ndarray, n: int, gate_name: str, targets: tuple[int, ...], *, inverse: bool = False
-) -> np.ndarray:
-    """Apply an exact 1Q/2Q Stim Clifford gate (or its inverse) via `DECOMP_1Q`/`DECOMP_2Q`."""
-    ref = ReferenceCHPTableau(n)
-    fac = compile_clifford_factors(ref, gate_name, targets)
-    out = vec.copy()
-    if not inverse and fac.p0 is not None:
-        out = _dense_apply_pauli(
-            out, n, _words_to_int(fac.p0.a_words), _words_to_int(fac.p0.b_words), int(fac.p0.kappa)
-        )
-    seq = reversed(fac.r_axes) if inverse else fac.r_axes
-    for ax in seq:
-        k = (int(ax.kappa) + (2 if inverse else 0)) & 3
-        out = _dense_apply_qturn(out, n, _words_to_int(ax.a_words), _words_to_int(ax.b_words), k)
-    if inverse and fac.p0 is not None:
-        out = _dense_apply_pauli(
-            out, n, _words_to_int(fac.p0.a_words), _words_to_int(fac.p0.b_words), int(fac.p0.kappa)
-        )
-    if fac.v:
-        out = out * _OMEGA_P[(-fac.v if inverse else fac.v) & 7]
-    return out
-
-
-def _phase_aligned_diff(a: np.ndarray, b: np.ndarray) -> float:
-    """Return min_{phi} ||a - e^{i phi} b||_inf."""
-    ov = np.vdot(b, a)
-    if abs(ov) > 1e-15:
-        b = b * (ov / abs(ov))
-    return float(np.max(np.abs(a - b)))
+bk = _bth.load_test_api()
+_OMEGA = _bth.OMEGA
+_OMEGA_P = _bth.OMEGA_P
+_nw = _bth.nw
+_tail_mask = _bth.tail_mask
+_int_to_words = _bth.int_to_words
+_words_to_int = _bth.words_to_int
+_herm_kappa = _bth.herm_kappa
+_anti_words = _bth.anti_words
+_anti_int = _bth.anti_int
+_dense_apply_pauli = _bth.dense_apply_pauli
+_dense_apply_qturn = _bth.dense_apply_qturn
+_dense_apply_turn = _bth.dense_apply_turn
+_dense_apply_clifford_gate = _bth.dense_apply_clifford_gate
+_phase_aligned_diff = _bth.phase_aligned_diff
+_bqfe_key_bytes = _bth.bqfe_key_bytes
 
 
 def _make_random_state(
     rng: np.random.Generator, n: int, steps: int | None = None
-) -> tuple[bk.BranchState, complex, np.ndarray]:
-    st = bk.BranchState.zero(n)
-    w = 1.0 + 0.0j
-    vec = np.zeros(1 << n, dtype=np.complex128)
-    vec[0] = 1.0
-    nw = _nw(n)
-    tm = _tail_mask(n)
-    n_steps = int(rng.integers(1, 2 * n + 4)) if steps is None else steps
-    for _ in range(n_steps):
-        xi = int(rng.integers(0, tm + 1))
-        zi = int(rng.integers(0, tm + 1))
-        k = _herm_kappa(xi, zi, bool(rng.integers(0, 2)))
-        xw = _int_to_words(xi, nw)
-        zw = _int_to_words(zi, nw)
-        if rng.random() < 0.8:
-            w *= st.qturn(xw, zw, k)
-            vec = _dense_apply_qturn(vec, n, xi, zi, k)
-        else:
-            w *= st.pauli(xw, zw, k)
-            vec = _dense_apply_pauli(vec, n, xi, zi, k)
+) -> tuple[Any, complex, np.ndarray]:
+    st, w, vec = _bth.make_random_state(rng, n, steps, p_qturn=0.8)
     w *= st.canon()
     return st, w, vec
 
@@ -194,28 +97,11 @@ def _make_commuting_turns(
 
 
 def _load_mfe_ref() -> tuple[Any, Any]:
-    mfe_path = _MAGIC_REF_DIR / "mfe.py"
-    if not mfe_path.is_file():
-        pytest.skip(f"Reference prototype not present: {mfe_path}")
-    added = str(_MAGIC_REF_DIR) not in sys.path
-    if added:
-        sys.path.insert(0, str(_MAGIC_REF_DIR))
-    try:
-        spec_b = importlib.util.spec_from_file_location("_bqfe_ref_wp3", _MAGIC_REF_DIR / "bqfe.py")
-        spec_m = importlib.util.spec_from_file_location("_mfe_ref_wp3", mfe_path)
-        assert spec_b is not None and spec_b.loader is not None
-        assert spec_m is not None and spec_m.loader is not None
-        bqfe_mod = importlib.util.module_from_spec(spec_b)
-        spec_b.loader.exec_module(bqfe_mod)
-        mfe_mod = importlib.util.module_from_spec(spec_m)
-        spec_m.loader.exec_module(mfe_mod)
+    with _bth.oracle_modules() as (bqfe_mod, mfe_mod, _bsm_mod):
         return mfe_mod, bqfe_mod
-    finally:
-        if added and str(_MAGIC_REF_DIR) in sys.path:
-            sys.path.remove(str(_MAGIC_REF_DIR))
 
 
-def _state_to_bqfe(st: bk.BranchState, bqfe_mod: Any) -> Any:
+def _state_to_bqfe(st: Any, bqfe_mod: Any) -> Any:
     n, d, h_w, A_w, ell, G, piv = st.to_arrays()
     q = bqfe_mod.Q(n)
     q.h = _words_to_int(h_w)
@@ -224,29 +110,6 @@ def _state_to_bqfe(st: bk.BranchState, bqfe_mod: Any) -> Any:
     q.gam = [sum((int(G[j, k]) << k) for k in range(d)) for j in range(d)]
     q.piv = [int(piv[j]) for j in range(d)]
     return q
-
-
-def _bqfe_key_bytes(q: Any) -> bytes:
-    import struct
-
-    n, d = q.n, len(q.cols)
-    nw = max(1, (n + 63) // 64)
-    n_tri = (d * (d - 1)) // 2 if d >= 2 else 0
-    gbuf = bytearray((n_tri + 7) // 8)
-    bit = 0
-    for j in range(d):
-        gj = q.gam[j]
-        for k in range(j + 1, d):
-            if (gj >> k) & 1:
-                gbuf[bit >> 3] |= 1 << (bit & 7)
-            bit += 1
-    return (
-        struct.pack("<II", n, d)
-        + q.h.to_bytes(nw * 8, "little")
-        + b"".join(c.to_bytes(nw * 8, "little") for c in q.cols)
-        + bytes(q.ell)
-        + bytes(gbuf)
-    )
 
 
 # ---------------------------------------------------------------------------------------------

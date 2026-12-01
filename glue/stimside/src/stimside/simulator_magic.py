@@ -1193,9 +1193,10 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                 bb._pending_u.append(("BLK", block.unit_steps))
             bb.frame_id = end_fid
             if hit_shots.size:
-                np.bitwise_xor.at(bb.fx, hit_shots, out_px[hit_outs])
-                np.bitwise_xor.at(bb.fz, hit_shots, out_pz[hit_outs])
-                bb.faults_realized["pauli_faults"] += int(block.out_weight[hit_outs].sum())
+                bb.apply_pauli_sparse(
+                    shots=hit_shots, px=out_px[hit_outs], pz=out_pz[hit_outs],
+                    fault_count=int(block.out_weight[hit_outs].sum()),
+                )
             self._circuit_time = block.end_idx
             return
 
@@ -1870,7 +1871,11 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
 
     def _apply_pauli_mask(self, pauli: Literal["X", "Y", "Z"], mask: NDArray[np.bool_]) -> None:
         if self._branch_batch is not None:
-            self._branch_batch.apply_pauli_mask(pauli, mask, is_fault=True)
+            self._branch_batch.apply_pauli_masks_xz(
+                mask if pauli != "Z" else None,
+                mask if pauli != "X" else None,
+                is_fault=True,
+            )
             return
         affected = np.flatnonzero(np.any(mask[: self._eff_nq], axis=1))
         if len(affected) == 0:
@@ -2942,7 +2947,12 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                 cond = cond & self._alive
             if np.any(cond):
                 if self._branch_batch is not None:
-                    self._branch_batch.apply_pauli_1q(q_t, pch, cond, is_fault=False)
+                    self._branch_batch.apply_pauli_sparse(
+                        shots=np.flatnonzero(cond),
+                        x_qubits=q_t if pch != "Z" else None,
+                        z_qubits=q_t if pch != "X" else None,
+                        fault_count=0,
+                    )
                 else:
                     self._apply_axis_to_shots(self._compile_axis([(q_t, pch)]), cond)
 
@@ -3056,8 +3066,9 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                     for q in z_set:
                         px ^= U.z2x[q]
                         pz ^= U.z2z[q]
-                    bb.apply_pauli_words_masked(
-                        px, pz, occ_shots, fault_count=int(occ_shots.size) * len(all_q)
+                    bb.apply_pauli_sparse(
+                        shots=occ_shots, px=px, pz=pz,
+                        fault_count=int(occ_shots.size) * len(all_q),
                     )
                     return
                 if not all_q:
@@ -3194,21 +3205,40 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             raw_arr = np.asarray(raw, dtype=np.intp)
             if bb is not None:
                 if n_out == 1:
-                    bb.apply_pauli_sparse_fixed(
-                        raw_arr[gs], ss, cname != "Z_ERROR", cname != "X_ERROR", is_fault=True
+                    qs_hit = raw_arr[gs]
+                    bb.apply_pauli_sparse(
+                        shots=ss,
+                        x_qubits=qs_hit if cname != "Z_ERROR" else None,
+                        z_qubits=qs_hit if cname != "X_ERROR" else None,
+                        fault_count=int(ss.size),
                     )
                 elif arity == 1:
                     assert idx_s is not None
-                    bb.apply_pauli_sparse_1q(
-                        raw_arr[gs], ss, _LUT_1Q_X[idx_s], _LUT_1Q_Z[idx_s], is_fault=True
+                    x_b, z_b = _LUT_1Q_X[idx_s], _LUT_1Q_Z[idx_s]
+                    bb.apply_pauli_sparse(
+                        x_qubits=raw_arr[gs[x_b]] if bool(x_b.any()) else None,
+                        x_shots=ss[x_b] if bool(x_b.any()) else None,
+                        z_qubits=raw_arr[gs[z_b]] if bool(z_b.any()) else None,
+                        z_shots=ss[z_b] if bool(z_b.any()) else None,
+                        fault_count=int(ss.size),
                     )
                 else:
                     assert idx_s is not None
-                    bb.apply_pauli_sparse_2q(
-                        raw_arr[2 * gs], raw_arr[2 * gs + 1], ss,
-                        _LUT_2Q_X0[idx_s], _LUT_2Q_Z0[idx_s],
-                        _LUT_2Q_X1[idx_s], _LUT_2Q_Z1[idx_s],
-                        is_fault=True,
+                    q0s, q1s = raw_arr[2 * gs], raw_arr[2 * gs + 1]
+                    x0, z0, x1, z1 = _LUT_2Q_X0[idx_s], _LUT_2Q_Z0[idx_s], _LUT_2Q_X1[idx_s], _LUT_2Q_Z1[idx_s]
+                    bb.apply_pauli_sparse(
+                        x_qubits=q0s[x0] if bool(x0.any()) else None,
+                        x_shots=ss[x0] if bool(x0.any()) else None,
+                        z_qubits=q0s[z0] if bool(z0.any()) else None,
+                        z_shots=ss[z0] if bool(z0.any()) else None,
+                        fault_count=int(np.count_nonzero(x0 | z0)),
+                    )
+                    bb.apply_pauli_sparse(
+                        x_qubits=q1s[x1] if bool(x1.any()) else None,
+                        x_shots=ss[x1] if bool(x1.any()) else None,
+                        z_qubits=q1s[z1] if bool(z1.any()) else None,
+                        z_shots=ss[z1] if bool(z1.any()) else None,
+                        fault_count=int(np.count_nonzero(x1 | z1)),
                     )
                 return
             xm = np.zeros((self._eff_nq, B), dtype=np.bool_)
