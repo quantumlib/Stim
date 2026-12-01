@@ -1614,13 +1614,17 @@ struct TransKeyHash {
     }
 };
 
+struct TransEntry {
+    int64_t child = 0;
+    uint32_t peak = 1U;
+};
+
 struct MeasKey {
     int64_t node_id = 0;
     uint64_t event_id = 0U;
-    uint8_t kind = 0U;
 
     inline bool operator==(const MeasKey& o) const noexcept {
-        return node_id == o.node_id && event_id == o.event_id && kind == o.kind;
+        return node_id == o.node_id && event_id == o.event_id;
     }
 };
 
@@ -1628,7 +1632,6 @@ struct MeasKeyHash {
     inline size_t operator()(const MeasKey& k) const noexcept {
         size_t h = static_cast<size_t>(splitmix64(static_cast<uint64_t>(k.node_id)));
         hash_combine_u64(h, k.event_id);
-        hash_combine_u64(h, k.kind);
         return h;
     }
 };
@@ -1637,6 +1640,8 @@ struct MeasEntry {
     double p0 = 0.0;
     int64_t child0 = -1;
     int64_t child1 = -1;
+    uint32_t peak0 = 1U;
+    uint32_t peak1 = 1U;
     uint8_t meas_type = kMeasDefinite;
     std::vector<uint64_t> absorb_x;
     std::vector<uint64_t> absorb_z;
@@ -1699,8 +1704,16 @@ struct MbrStore {
     std::vector<uint64_t> pend_xz_pool;  // 2 * nw words per pending item: x[0..nw-1], z[0..nw-1]
     std::vector<uint8_t> pend_ke_pool;   // 1 byte per pending item: (e & 7) | ((kappa & 3) << 3)
     std::map<uint64_t, uint64_t> node_branches_hist;
+    std::unordered_map<uint64_t, int64_t> node_intern_head;
+    std::vector<int64_t> node_intern_next;
 
-    std::unordered_map<TransKey, int64_t, TransKeyHash> trans;
+    struct InternUndo {
+        uint64_t hash = 0ULL;
+        int64_t prev_head = -1;
+        uint64_t added_bytes = 0U;
+    };
+
+    std::unordered_map<TransKey, TransEntry, TransKeyHash> trans;
     std::unordered_map<MeasKey, MeasEntry, MeasKeyHash> meas;
     std::unordered_map<PeekKey, PeekEntry, PeekKeyHash> peek;
 
@@ -1731,17 +1744,24 @@ struct MbrStore {
     uint64_t work_limit = 0U;
     size_t last_budget_branches = 0U;
 
+    inline int32_t check_peak_cap(size_t pk) noexcept {
+        if (max_components > 0U && pk > max_components) {
+            last_budget_branches = pk;
+            return kErrBudget;
+        }
+        return kOk;
+    }
+
+    static inline int16_t clamp_peak_i16(uint32_t pk) noexcept {
+        return static_cast<int16_t>(pk > 32767U ? 32767U : pk);
+    }
+
     inline int32_t check_node_cap(int64_t nid) noexcept {
         if (max_components == 0U || nid < 0 || static_cast<size_t>(nid) >= nodes.size()) {
             return kOk;
         }
         const MbrNode& nd = nodes[static_cast<size_t>(nid)];
-        const size_t pk = std::max(nd.branch_len, static_cast<size_t>(nd.transient_peak));
-        if (pk > max_components) {
-            last_budget_branches = pk;
-            return kErrBudget;
-        }
-        return kOk;
+        return check_peak_cap(std::max(nd.branch_len, static_cast<size_t>(nd.transient_peak)));
     }
 
     inline uint64_t state_bytes(const MbrState& s, const std::string& key) const noexcept {
@@ -1755,7 +1775,7 @@ struct MbrStore {
     }
 
     inline uint64_t node_bytes(const MbrNode& nd) const noexcept {
-        return sizeof(MbrNode)
+        return sizeof(MbrNode) + sizeof(int64_t)
             + nd.branch_len * sizeof(MbrBranch)
             + nd.pend_len * (2U * nw * sizeof(uint64_t) + sizeof(uint8_t));
     }
@@ -1820,15 +1840,147 @@ struct MbrStore {
         return ins.first->second;
     }
 
+    inline uint64_t hash_node_support(
+        const std::vector<MbrBranch>& branches,
+        const std::vector<MbrPending>& pend
+    ) const noexcept {
+        uint64_t h_pend = 0ULL;
+        for (const MbrPending& p : pend) {
+            uint64_t hp = splitmix64(
+                static_cast<uint64_t>((p.e & 7U) | ((p.kappa & 3U) << 3U)) + 0x517cc1b727220a95ULL
+            );
+            for (size_t w = 0; w < nw; ++w) {
+                hp = splitmix64(hp ^ splitmix64(p.x[w] + 0x9e3779b97f4a7c15ULL));
+                hp = splitmix64(hp ^ splitmix64(p.z[w] + 0xbf58476d1ce4e5b9ULL));
+            }
+            h_pend += hp;  // commutative mod 2^64: order-independent over commuting pending turns
+        }
+        uint64_t h = splitmix64(h_pend);
+        h = splitmix64(
+            h ^ ((static_cast<uint64_t>(pend.size()) << 32U) ^ static_cast<uint64_t>(branches.size()))
+        );
+        for (const MbrBranch& br : branches) {
+            h = splitmix64(h ^ static_cast<uint64_t>(br.state_id));
+        }
+        return h;
+    }
+
+    inline bool pending_equal_unordered(
+        const MbrNode& cnd,
+        const std::vector<MbrPending>& pend
+    ) const noexcept {
+        const size_t np_sz = pend.size();
+        if (cnd.pend_len != np_sz) return false;
+        if (np_sz == 0U) return true;
+        const size_t stride = 2U * nw;
+        const uint64_t* base_xz = pend_xz_pool.data() + cnd.pend_off * stride;
+        const uint8_t* base_ke = pend_ke_pool.data() + cnd.pend_off;
+        // Fast path: check identical arrival order first.
+        bool same_order = true;
+        for (size_t i = 0; i < np_sz; ++i) {
+            const uint8_t ke = static_cast<uint8_t>((pend[i].e & 7U) | ((pend[i].kappa & 3U) << 3U));
+            if (base_ke[i] != ke
+                || !pauli_xz_equal(
+                    base_xz + i * stride, base_xz + i * stride + nw,
+                    pend[i].x.data(), pend[i].z.data(), nw
+                )) {
+                same_order = false;
+                break;
+            }
+        }
+        if (same_order) return true;
+        if (np_sz == 1U) return false;
+        // Pending (x, z) entries in a node are pairwise distinct; verify set equality.
+        for (size_t i = 0; i < np_sz; ++i) {
+            const uint8_t ke = static_cast<uint8_t>((pend[i].e & 7U) | ((pend[i].kappa & 3U) << 3U));
+            bool found = false;
+            for (size_t j = 0; j < np_sz; ++j) {
+                if (base_ke[j] == ke
+                    && pauli_xz_equal(
+                        base_xz + j * stride, base_xz + j * stride + nw,
+                        pend[i].x.data(), pend[i].z.data(), nw
+                    )) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return false;
+        }
+        return true;
+    }
+
+    inline int64_t find_interned_node(
+        uint64_t shash,
+        const std::vector<MbrBranch>& branches,
+        const std::vector<MbrPending>& pend
+    ) const noexcept {
+        constexpr double kMergeTol = 1e-10;
+        auto iit = node_intern_head.find(shash);
+        if (iit == node_intern_head.end()) return -1;
+        const size_t nb_sz = branches.size();
+        const size_t np_sz = pend.size();
+        if (nb_sz == 0U) return -1;
+        const MbrComplex w0 = branches[0].w;
+        const double a0 = cabs(w0);
+        if (a0 <= 0.0) return -1;
+        for (int64_t cand_nid = iit->second; cand_nid >= 0;
+             cand_nid = node_intern_next[static_cast<size_t>(cand_nid)]) {
+            const MbrNode& cnd = nodes[static_cast<size_t>(cand_nid)];
+            if (cnd.branch_len != nb_sz || cnd.pend_len != np_sz) continue;
+            const MbrBranch* cbr = branch_pool.data() + cnd.branch_off;
+            bool ids_ok = true;
+            for (size_t j = 0; j < nb_sz; ++j) {
+                if (cbr[j].state_id != branches[j].state_id) {
+                    ids_ok = false;
+                    break;
+                }
+            }
+            if (!ids_ok) continue;
+            const MbrComplex c0 = cbr[0].w;
+            const double b0 = cabs(c0);
+            if (b0 <= 0.0) continue;
+            if (std::abs(a0 - b0) > kMergeTol * std::max(1.0, std::max(a0, b0))) continue;
+            if (nb_sz > 1U) {
+                const MbrComplex rel_ph = cscale(cmul(c0, cconj(w0)), 1.0 / (a0 * b0));
+                bool w_ok = true;
+                for (size_t j = 1U; j < nb_sz; ++j) {
+                    const MbrComplex rot = cmul(branches[j].w, rel_ph);
+                    const double diff = cabs(csub(rot, cbr[j].w));
+                    const double scale = std::max(1.0, std::max(cabs(branches[j].w), cabs(cbr[j].w)));
+                    if (diff > kMergeTol * scale) {
+                        w_ok = false;
+                        break;
+                    }
+                }
+                if (!w_ok) continue;
+            }
+            if (pending_equal_unordered(cnd, pend)) return cand_nid;
+        }
+        return -1;
+    }
+
     inline int64_t push_node(
         const std::vector<MbrBranch>& branches,
         const std::vector<MbrPending>& pend,
-        uint32_t transient_peak
+        uint32_t transient_peak,
+        bool intern = true,
+        InternUndo* out_undo = nullptr,
+        bool* out_was_new = nullptr
     ) {
+        if (out_was_new != nullptr) *out_was_new = false;
         const size_t nb_sz = branches.size();
         const size_t np_sz = pend.size();
         const uint32_t nb = static_cast<uint32_t>(nb_sz);
         if (transient_peak < nb) transient_peak = nb;
+
+        uint64_t shash = 0ULL;
+        if (intern) {
+            shash = hash_node_support(branches, pend);
+            const int64_t existing = find_interned_node(shash, branches, pend);
+            if (existing >= 0) {
+                return existing;
+            }
+        }
 
         size_t stride = 0U, add_pwords = 0U;
         if (!mul_within(size_t(2), nw, kMaxElems, stride)
@@ -1842,14 +1994,25 @@ struct MbrStore {
             throw std::bad_alloc();
         }
 
-        // Strong OOM safety: reserve all pools and map entry BEFORE any mutation.
+        // Strong OOM safety: reserve all pools and map slots BEFORE any mutation.
         reserve_geometric(nodes, nodes.size() + 1U);
+        reserve_geometric(node_intern_next, nodes.size() + 1U);
         reserve_geometric(branch_pool, branch_pool.size() + nb_sz);
         reserve_geometric(pend_xz_pool, pend_xz_pool.size() + add_pwords);
         reserve_geometric(pend_ke_pool, pend_ke_pool.size() + np_sz);
         auto hist_it = node_branches_hist.find(static_cast<uint64_t>(nb));
         if (hist_it == node_branches_hist.end()) {
             hist_it = node_branches_hist.emplace(static_cast<uint64_t>(nb), 0U).first;
+        }
+        const int64_t nid = static_cast<int64_t>(nodes.size());
+        std::unordered_map<uint64_t, int64_t>::iterator intern_it = node_intern_head.end();
+        int64_t prev_head = -1;
+        uint64_t intern_add_bytes = 0U;
+        if (intern) {
+            auto ins = node_intern_head.emplace(shash, -1);
+            intern_it = ins.first;
+            prev_head = ins.second ? -1 : intern_it->second;
+            if (ins.second) intern_add_bytes = 32U;
         }
 
         // Below is noexcept: all capacities and map slots are already allocated.
@@ -1863,12 +2026,21 @@ struct MbrStore {
             for (size_t w = 0; w < nw; ++w) pend_xz_pool.push_back(p.z[w]);
             pend_ke_pool.push_back(static_cast<uint8_t>((p.e & 7U) | ((p.kappa & 3U) << 3U)));
         }
-        const int64_t nid = static_cast<int64_t>(nodes.size());
         const MbrNode nd{b_off, nb_sz, p_off, np_sz, transient_peak};
         const uint64_t add_b = node_bytes(nd);
         nodes.push_back(nd);
+        node_intern_next.push_back(prev_head);
         hist_it->second += 1U;
-        bytes_estimate += add_b;
+        bytes_estimate += add_b + intern_add_bytes;
+        if (intern) {
+            intern_it->second = nid;
+            if (out_undo != nullptr) {
+                out_undo->hash = shash;
+                out_undo->prev_head = prev_head;
+                out_undo->added_bytes = intern_add_bytes;
+            }
+            if (out_was_new != nullptr) *out_was_new = true;
+        }
         return nid;
     }
 
@@ -1898,6 +2070,14 @@ struct MbrStore {
         std::map<uint64_t, uint64_t> new_hist;
         new_hist.emplace(1U, 1U);
 
+        std::vector<MbrPending> empty_pend;
+        const uint64_t root_shash = hash_node_support(new_branch_pool, empty_pend);
+        decltype(node_intern_head) new_node_intern_head;
+        new_node_intern_head.emplace(root_shash, 0);
+        std::vector<int64_t> new_node_intern_next;
+        new_node_intern_next.reserve(1U);
+        new_node_intern_next.push_back(-1);
+
         // Fresh empty hash maps so clear() releases old bucket arrays rather than pinning 300k buckets.
         decltype(trans) empty_trans;
         decltype(meas) empty_meas;
@@ -1916,6 +2096,8 @@ struct MbrStore {
         pend_xz_pool.swap(new_pend_xz_pool);
         pend_ke_pool.swap(new_pend_ke_pool);
         node_branches_hist.swap(new_hist);
+        node_intern_head.swap(new_node_intern_head);
+        node_intern_next.swap(new_node_intern_next);
         trans.swap(empty_trans);
         meas.swap(empty_meas);
         peek.swap(empty_peek);
@@ -2074,6 +2256,8 @@ struct NodeRollbackGuard {
     size_t orig_branches;
     size_t orig_pend_xz;
     size_t orig_pend_ke;
+    MbrStore::InternUndo intern_undos[2];
+    size_t n_intern_undos = 0U;
     bool committed = false;
 
     explicit NodeRollbackGuard(MbrStore& store) noexcept
@@ -2083,10 +2267,41 @@ struct NodeRollbackGuard {
           orig_pend_xz(store.pend_xz_pool.size()),
           orig_pend_ke(store.pend_ke_pool.size()) {}
 
+    inline int64_t push_node(
+        const std::vector<MbrBranch>& branches,
+        const std::vector<MbrPending>& pend,
+        uint32_t transient_peak,
+        bool intern = true
+    ) {
+        bool was_new = false;
+        MbrStore::InternUndo u{};
+        const int64_t nid = st.push_node(
+            branches, pend, transient_peak, intern,
+            (intern && n_intern_undos < 2U) ? &u : nullptr, &was_new
+        );
+        if (was_new && intern && n_intern_undos < 2U) {
+            intern_undos[n_intern_undos++] = std::move(u);
+        }
+        return nid;
+    }
+
     inline void commit() noexcept { committed = true; }
 
     ~NodeRollbackGuard() noexcept {
         if (committed) return;
+        while (n_intern_undos > 0U) {
+            const MbrStore::InternUndo& u = intern_undos[--n_intern_undos];
+            auto it = st.node_intern_head.find(u.hash);
+            if (it != st.node_intern_head.end()) {
+                if (u.prev_head < 0) {
+                    st.node_intern_head.erase(it);
+                } else {
+                    it->second = u.prev_head;
+                }
+            }
+            st.bytes_estimate = (st.bytes_estimate >= u.added_bytes)
+                ? (st.bytes_estimate - u.added_bytes) : 0U;
+        }
         while (st.nodes.size() > orig_nodes) {
             const MbrNode& nd = st.nodes.back();
             const uint64_t nb = static_cast<uint64_t>(nd.branch_len);
@@ -2102,6 +2317,7 @@ struct NodeRollbackGuard {
             st.bytes_estimate = (st.bytes_estimate >= b) ? (st.bytes_estimate - b) : 0U;
             st.nodes.pop_back();
         }
+        st.node_intern_next.resize(orig_nodes);
         st.branch_pool.resize(orig_branches);
         st.pend_xz_pool.resize(orig_pend_xz);
         st.pend_ke_pool.resize(orig_pend_ke);
@@ -2730,23 +2946,40 @@ inline int32_t store_meas_or_peek(
         PeekKey pkey{node_id, event_id};
         auto pit = store.peek.find(pkey);
         if (pit != store.peek.end()) {
-            if (store.max_components > 0U && static_cast<size_t>(pit->second.peak) > store.max_components) {
-                store.last_budget_branches = static_cast<size_t>(pit->second.peak);
-                return kErrBudget;
-            }
+            const int32_t cap_rc = store.check_peak_cap(pit->second.peak);
+            if (cap_rc != kOk) return cap_rc;
             store.transitions_hit[kKindPeek] += 1U;
             out_p0 = pit->second.p0;
             return kOk;
         }
+        auto mit = store.meas.find(MeasKey{node_id, event_id});
+        if (mit != store.meas.end()) {
+            const MeasEntry& me = mit->second;
+            if (me.child0 >= 0) {
+                const int32_t cap_rc = store.check_peak_cap(me.peak0);
+                if (cap_rc != kOk) return cap_rc;
+            }
+            if (me.child1 >= 0) {
+                const int32_t cap_rc = store.check_peak_cap(me.peak1);
+                if (cap_rc != kOk) return cap_rc;
+            }
+            store.transitions_hit[kKindPeek] += 1U;
+            out_p0 = me.p0;
+            return kOk;
+        }
     } else {
-        MeasKey mkey{node_id, event_id, kind};
+        MeasKey mkey{node_id, event_id};
         auto mit = store.meas.find(mkey);
         if (mit != store.meas.end()) {
             const MeasEntry& me = mit->second;
-            int32_t cap_rc = store.check_node_cap(me.child0);
-            if (cap_rc != kOk) return cap_rc;
-            cap_rc = store.check_node_cap(me.child1);
-            if (cap_rc != kOk) return cap_rc;
+            if (me.child0 >= 0) {
+                const int32_t cap_rc = store.check_peak_cap(me.peak0);
+                if (cap_rc != kOk) return cap_rc;
+            }
+            if (me.child1 >= 0) {
+                const int32_t cap_rc = store.check_peak_cap(me.peak1);
+                if (cap_rc != kOk) return cap_rc;
+            }
             store.transitions_hit[kind] += 1U;
             out_p0 = me.p0;
             *out_child0 = me.child0;
@@ -2805,15 +3038,18 @@ inline int32_t store_meas_or_peek(
             return kOk;
         }
         NodeRollbackGuard guard(store);
+        const uint32_t def_peak = std::max(res_peak, static_cast<uint32_t>(working_branches.size()));
         const int64_t target_nid = did_resolve
-            ? store.push_node(std::move(working_branches), {}, res_peak)
+            ? guard.push_node(working_branches, {}, def_peak)
             : node_id;
         MeasEntry me;
         me.p0 = p0;
         me.child0 = all_pos ? target_nid : -1;
         me.child1 = all_pos ? -1 : target_nid;
+        me.peak0 = all_pos ? def_peak : 1U;
+        me.peak1 = all_pos ? 1U : def_peak;
         me.meas_type = kMeasDefinite;
-        store.meas.emplace(MeasKey{node_id, event_id, kind}, std::move(me));
+        store.meas.emplace(MeasKey{node_id, event_id}, std::move(me));
         store.meas_definite += 1U;
         store.transitions_new[kind] += 1U;
         store.bytes_estimate += 64U + sizeof(MeasEntry);
@@ -2861,16 +3097,18 @@ inline int32_t store_meas_or_peek(
         }
         const uint32_t peak0 = std::max(res_peak, static_cast<uint32_t>(b0.size()));
         NodeRollbackGuard guard(store);
-        const int64_t c0 = store.push_node(std::move(b0), std::move(working_pend), peak0);
+        const int64_t c0 = guard.push_node(b0, working_pend, peak0);
         MeasEntry me;
         me.p0 = 0.5;
         me.child0 = c0;
         me.child1 = c0;
+        me.peak0 = peak0;
+        me.peak1 = peak0;
         me.meas_type = kMeasAbsorbed;
         me.absorb_x = std::move(qx);
         me.absorb_z = std::move(qz);
         const uint64_t add_bytes = 64U + sizeof(MeasEntry) + 2U * nw * sizeof(uint64_t);
-        auto ins = store.meas.emplace(MeasKey{node_id, event_id, kind}, std::move(me));
+        auto ins = store.meas.emplace(MeasKey{node_id, event_id}, std::move(me));
         store.meas_absorbed += 1U;
         store.transitions_new[kind] += 1U;
         store.bytes_estimate += add_bytes;
@@ -2962,32 +3200,22 @@ inline int32_t store_meas_or_peek(
 
     const uint32_t peak0 = std::max(res_peak, static_cast<uint32_t>(b0.size()));
     const uint32_t peak1 = std::max(res_peak, static_cast<uint32_t>(b1.size()));
-    std::vector<MbrPending> pend0;
-    if (has0 && has1) {
-        pend0 = working_pend;
-    }
     NodeRollbackGuard guard(store);
     const int64_t c0 = has0
-        ? store.push_node(
-              std::move(b0),
-              has1 ? std::move(pend0) : std::move(working_pend),
-              peak0
-          )
+        ? guard.push_node(b0, working_pend, peak0)
         : -1;
     const int64_t c1 = has1
-        ? store.push_node(
-              std::move(b1),
-              std::move(working_pend),
-              peak1
-          )
+        ? guard.push_node(b1, working_pend, peak1)
         : -1;
 
     MeasEntry me;
     me.p0 = p0_out;
     me.child0 = c0;
     me.child1 = c1;
+    me.peak0 = has0 ? peak0 : 1U;
+    me.peak1 = has1 ? peak1 : 1U;
     me.meas_type = kMeasForked;
-    store.meas.emplace(MeasKey{node_id, event_id, kind}, std::move(me));
+    store.meas.emplace(MeasKey{node_id, event_id}, std::move(me));
     store.meas_forked += 1U;
     store.transitions_new[kind] += 1U;
     store.bytes_estimate += 64U + sizeof(MeasEntry);
@@ -3146,15 +3374,17 @@ inline int32_t store_step_rotations_inner(
     const uint64_t* ax_z,
     const uint8_t* ax_kappa,
     const uint8_t* ax_e,
-    int64_t& out_child
+    int64_t& out_child,
+    uint32_t& out_peak
 ) {
     const TransKey tkey{node_id, event_id, sign_bits, kind};
     auto tit = st.trans.find(tkey);
     if (tit != st.trans.end()) {
-        const int32_t cap_rc = st.check_node_cap(tit->second);
+        const int32_t cap_rc = st.check_peak_cap(tit->second.peak);
         if (cap_rc != kOk) return cap_rc;
         st.transitions_hit[kind] += 1U;
-        out_child = tit->second;
+        out_child = tit->second.child;
+        out_peak = tit->second.peak;
         return kOk;
     }
 
@@ -3199,14 +3429,18 @@ inline int32_t store_step_rotations_inner(
     }
 
     accumulate_pending_inplace(pend, incoming, nw);
+    if (static_cast<uint32_t>(branches.size()) > peak) {
+        peak = static_cast<uint32_t>(branches.size());
+    }
 
     NodeRollbackGuard guard(st);
-    const int64_t cid = st.push_node(branches, pend, peak);
-    st.trans.emplace(tkey, cid);
+    const int64_t cid = guard.push_node(branches, pend, peak);
+    st.trans.emplace(tkey, TransEntry{cid, peak});
     st.bytes_estimate += 64U;
     st.transitions_new[kind] += 1U;
     guard.commit();
     out_child = cid;
+    out_peak = peak;
     return kOk;
 }
 
@@ -3221,15 +3455,17 @@ inline int32_t store_step_qturns_inner(
     const uint64_t* qt_x,
     const uint64_t* qt_z,
     const uint8_t* qt_kappa,
-    int64_t& out_child
+    int64_t& out_child,
+    uint32_t& out_peak
 ) {
     const TransKey tkey{node_id, event_id, sign_bits, kind};
     auto tit = st.trans.find(tkey);
     if (tit != st.trans.end()) {
-        const int32_t cap_rc = st.check_node_cap(tit->second);
+        const int32_t cap_rc = st.check_peak_cap(tit->second.peak);
         if (cap_rc != kOk) return cap_rc;
         st.transitions_hit[kind] += 1U;
-        out_child = tit->second;
+        out_child = tit->second.child;
+        out_peak = tit->second.peak;
         return kOk;
     }
 
@@ -3237,7 +3473,7 @@ inline int32_t store_step_qturns_inner(
     const MbrNode& src_nd = st.nodes[static_cast<size_t>(node_id)];
     std::vector<MbrBranch> branches = st.copy_node_branches(src_nd);
     std::vector<MbrPending> pend = st.copy_node_pend(src_nd);
-    const uint32_t peak = static_cast<uint32_t>(branches.size());
+    uint32_t peak = static_cast<uint32_t>(branches.size());
 
     std::vector<MbrBranch> updated;
     updated.reserve(branches.size());
@@ -3279,14 +3515,18 @@ inline int32_t store_step_qturns_inner(
     const int32_t mrc = merge_and_sort_branches(st, updated, merged);
     if (mrc != kOk) return mrc;
     if (!branches.empty() && merged.empty()) return kErrFloatDrift;
+    if (static_cast<uint32_t>(merged.size()) > peak) {
+        peak = static_cast<uint32_t>(merged.size());
+    }
 
     NodeRollbackGuard guard(st);
-    const int64_t cid = st.push_node(merged, pend, peak);
-    st.trans.emplace(tkey, cid);
+    const int64_t cid = guard.push_node(merged, pend, peak);
+    st.trans.emplace(tkey, TransEntry{cid, peak});
     st.bytes_estimate += 64U;
     st.transitions_new[kind] += 1U;
     guard.commit();
     out_child = cid;
+    out_peak = peak;
     return kOk;
 }
 
@@ -3655,20 +3895,24 @@ inline int32_t store_meas_resolved(
     const uint64_t* mx, const uint64_t* mz, uint8_t mkappa,
     BatchMeasResolved& out
 ) {
-    const MeasKey mkey{node_id, event_id, kind};
+    const MeasKey mkey{node_id, event_id};
     auto mit = store.meas.find(mkey);
     if (mit != store.meas.end()) {
         const MeasEntry& me = mit->second;
-        int32_t cap_rc = store.check_node_cap(me.child0);
-        if (cap_rc != kOk) return cap_rc;
-        cap_rc = store.check_node_cap(me.child1);
-        if (cap_rc != kOk) return cap_rc;
+        if (me.child0 >= 0) {
+            const int32_t cap_rc = store.check_peak_cap(me.peak0);
+            if (cap_rc != kOk) return cap_rc;
+        }
+        if (me.child1 >= 0) {
+            const int32_t cap_rc = store.check_peak_cap(me.peak1);
+            if (cap_rc != kOk) return cap_rc;
+        }
         store.transitions_hit[kind] += 1U;
         out.p0 = me.p0;
         out.child0 = me.child0;
         out.child1 = me.child1;
-        out.pk0 = store.node_peak_i16(me.child0);
-        out.pk1 = (me.child1 == me.child0) ? out.pk0 : store.node_peak_i16(me.child1);
+        out.pk0 = MbrStore::clamp_peak_i16(me.peak0);
+        out.pk1 = MbrStore::clamp_peak_i16(me.peak1);
         out.meas_type = me.meas_type;
         out.absorb_x = (me.meas_type == kMeasAbsorbed) ? me.absorb_x.data() : nullptr;
         out.absorb_z = (me.meas_type == kMeasAbsorbed) ? me.absorb_z.data() : nullptr;
@@ -3694,8 +3938,8 @@ inline int32_t store_meas_resolved(
     out.p0 = me.p0;
     out.child0 = me.child0;
     out.child1 = me.child1;
-    out.pk0 = store.node_peak_i16(me.child0);
-    out.pk1 = (me.child1 == me.child0) ? out.pk0 : store.node_peak_i16(me.child1);
+    out.pk0 = MbrStore::clamp_peak_i16(me.peak0);
+    out.pk1 = MbrStore::clamp_peak_i16(me.peak1);
     out.meas_type = me.meas_type;
     out.absorb_x = (me.meas_type == kMeasAbsorbed) ? me.absorb_x.data() : nullptr;
     out.absorb_z = (me.meas_type == kMeasAbsorbed) ? me.absorb_z.data() : nullptr;
@@ -4560,7 +4804,7 @@ int32_t mbr_store_node_from_branches(
         }
         const uint32_t peak = static_cast<uint32_t>(merged.size());
         mbr::NodeRollbackGuard guard(*st);
-        const int64_t nid = st->push_node(std::move(merged), std::move(pend), peak);
+        const int64_t nid = guard.push_node(merged, pend, peak, false);
         guard.commit();
         *out_node_id = nid;
         return mbr::kOk;
@@ -4590,7 +4834,7 @@ int32_t mbr_store_resolve_node(void* store, int64_t node_id, int64_t* out_node_i
         const int32_t rc = mbr::resolve_branches(*st, in_b, in_p, resolved, peak);
         if (rc != mbr::kOk) return rc;
         mbr::NodeRollbackGuard guard(*st);
-        const int64_t nid = st->push_node(resolved, {}, peak);
+        const int64_t nid = guard.push_node(resolved, {}, peak, false);
         guard.commit();
         *out_node_id = nid;
         return mbr::kOk;
@@ -4619,8 +4863,9 @@ int32_t mbr_store_step_rotations(
         );
         if (vrc != mbr::kOk) return vrc;
         int64_t cid = 0;
+        uint32_t cpk = 1U;
         const int32_t rc = mbr::store_step_rotations_inner(
-            *st, node_id, event_id, kind, sign_bits, n_axes, ax_x, ax_z, ax_kappa, ax_e, cid
+            *st, node_id, event_id, kind, sign_bits, n_axes, ax_x, ax_z, ax_kappa, ax_e, cid, cpk
         );
         if (rc == mbr::kOk) *out_child = cid;
         return rc;
@@ -4663,8 +4908,9 @@ int32_t mbr_store_step_qturns(
             if (!mbr::is_hermitian(qx, qz, qk, nw)) return mbr::kErrInvalidArg;
         }
         int64_t cid = 0;
+        uint32_t cpk = 1U;
         const int32_t rc = mbr::store_step_qturns_inner(
-            *st, node_id, event_id, kind, sign_bits, n_qturns, qt_x, qt_z, qt_kappa, cid
+            *st, node_id, event_id, kind, sign_bits, n_qturns, qt_x, qt_z, qt_kappa, cid, cpk
         );
         if (rc == mbr::kOk) *out_child = cid;
         return rc;
@@ -4853,11 +5099,11 @@ int32_t mbr_batch_step_rotations(
             const mbr::TransKey tkey{nid, event_id, sb, kind};
             auto tit = st->trans.find(tkey);
             if (tit != st->trans.end()) {
-                const int32_t cap_rc = st->check_node_cap(tit->second);
+                const int32_t cap_rc = st->check_peak_cap(tit->second.peak);
                 if (cap_rc != mbr::kOk) return cap_rc;
                 st->transitions_hit[kind] += 1U;
-                out.cid = tit->second;
-                out.peak = st->node_peak_i16(out.cid);
+                out.cid = tit->second.child;
+                out.peak = mbr::MbrStore::clamp_peak_i16(tit->second.peak);
                 return mbr::kOk;
             }
             uint8_t fk_stack[32];
@@ -4874,12 +5120,13 @@ int32_t mbr_batch_step_rotations(
                 fk[i] = static_cast<uint8_t>((base_kappa[i] + flip) & 3U);
             }
             int64_t cid = 0;
+            uint32_t cpk = 1U;
             const int32_t rc = mbr::store_step_rotations_inner(
-                *st, nid, event_id, kind, sb, n_axes, base_x, base_z, fk, ax_e, cid
+                *st, nid, event_id, kind, sb, n_axes, base_x, base_z, fk, ax_e, cid, cpk
             );
             if (rc != mbr::kOk) return rc;
             out.cid = cid;
-            out.peak = st->node_peak_i16(cid);
+            out.peak = mbr::MbrStore::clamp_peak_i16(cpk);
             return mbr::kOk;
         };
 
@@ -5033,11 +5280,11 @@ int32_t mbr_batch_step_qturns(
             const mbr::TransKey tkey{nid, event_id, sb, kind};
             auto tit = st->trans.find(tkey);
             if (tit != st->trans.end()) {
-                const int32_t cap_rc = st->check_node_cap(tit->second);
+                const int32_t cap_rc = st->check_peak_cap(tit->second.peak);
                 if (cap_rc != mbr::kOk) return cap_rc;
                 st->transitions_hit[kind] += 1U;
-                out.cid = tit->second;
-                out.peak = st->node_peak_i16(out.cid);
+                out.cid = tit->second.child;
+                out.peak = mbr::MbrStore::clamp_peak_i16(tit->second.peak);
                 return mbr::kOk;
             }
             uint8_t fk[32];
@@ -5046,12 +5293,13 @@ int32_t mbr_batch_step_qturns(
                 fk[j] = static_cast<uint8_t>((bk_snap[j] + flip) & 3U);
             }
             int64_t cid = 0;
+            uint32_t cpk = 1U;
             const int32_t rc = mbr::store_step_qturns_inner(
-                *st, nid, event_id, kind, sb, n_qturns, base_x, base_z, fk, cid
+                *st, nid, event_id, kind, sb, n_qturns, base_x, base_z, fk, cid, cpk
             );
             if (rc != mbr::kOk) return rc;
             out.cid = cid;
-            out.peak = st->node_peak_i16(cid);
+            out.peak = mbr::MbrStore::clamp_peak_i16(cpk);
             return mbr::kOk;
         };
 

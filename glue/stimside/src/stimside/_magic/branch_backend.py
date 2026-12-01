@@ -171,6 +171,8 @@ class _SharedBranchStore:
         self._next_frame_id: int = 1
         self.event_ids: dict[Any, int] = {}
         self.event_data: dict[int, Any] = {}
+        self.pauli_eids: dict[tuple[bytes, bytes, int], int] = {}
+        self.pauli_event_cache: dict[Any, tuple[int, Any]] = {}
         self._next_event_id: int = 1
         self.node_peak_cache: dict[int, int] = {0: 1}
         self._py_bytes: int = 0
@@ -248,6 +250,8 @@ class _SharedBranchStore:
                 self._next_frame_id = 1
                 self.event_ids.clear()
                 self.event_data.clear()
+                self.pauli_eids.clear()
+                self.pauli_event_cache.clear()
                 self._next_event_id = 1
                 self.node_peak_cache.clear()
                 self.node_peak_cache[0] = 1
@@ -298,6 +302,29 @@ class _SharedBranchStore:
             self.event_ids[event_key] = eid
             self._py_bytes += _EVENT_ENTRY_OVERHEAD_BYTES + _payload_nbytes(payload)
             return eid, payload
+
+    def get_or_compile_pauli_event(
+        self, event_key: Any, compile_fn: Callable[[], Any]
+    ) -> tuple[int, Any]:
+        """Compile a measurement/reset/peek/postselect event sharing one `eid` per pulled-back Pauli."""
+        with self.lock:
+            self._check_not_poisoned()
+            hit = self.pauli_event_cache.get(event_key)
+            if hit is not None:
+                return hit
+            payload = compile_fn()
+            mx, mz, mk = payload[0], payload[1], int(payload[2]) & 3
+            pkey = (mx.tobytes(), mz.tobytes(), mk)
+            eid = self.pauli_eids.get(pkey)
+            if eid is None:
+                eid = self._next_event_id
+                self._next_event_id += 1
+                self.pauli_eids[pkey] = eid
+                self._py_bytes += _EVENT_ENTRY_OVERHEAD_BYTES
+            entry = (eid, payload)
+            self.pauli_event_cache[event_key] = entry
+            self._py_bytes += _EVENT_ENTRY_OVERHEAD_BYTES + _payload_nbytes(payload)
+            return entry
 
     def node_peak_unlocked(self, nid: int) -> int:
         self._check_not_poisoned()
@@ -1300,8 +1327,8 @@ class BranchBatch:
                     int(obs.a_words.ctypes.data), int(obs.b_words.ctypes.data),
                     int(kick.a_words.ctypes.data), int(kick.b_words.ctypes.data),
                 )
-            eid, (_mx, _mz, mk, _kx, _kz, mx_p, mz_p, kx_p, kz_p) = self.store.get_or_compile_event(
-                (self.frame_id, "RESET", q, reset_basis), _compile_reset
+            eid, (_mx, _mz, mk, _kx, _kz, mx_p, mz_p, kx_p, kz_p) = self.store.get_or_compile_pauli_event(
+                (self.frame_id, "M_RST", q, reset_basis), _compile_reset
             )
         else:
             terms_t = terms if type(terms) is tuple else tuple((int(q), p) for q, p in terms)
@@ -1313,8 +1340,8 @@ class BranchBatch:
                     obs.a_words, obs.b_words, int(obs.kappa) & 3,
                     int(obs.a_words.ctypes.data), int(obs.b_words.ctypes.data),
                 )
-            eid, (_mx, _mz, mk, mx_p, mz_p) = self.store.get_or_compile_event(
-                (self.frame_id, "MEAS", terms_t, neg_b), _compile_meas
+            eid, (_mx, _mz, mk, mx_p, mz_p) = self.store.get_or_compile_pauli_event(
+                (self.frame_id, "M_OBS", terms_t, neg_b), _compile_meas
             )
             kx_p = kz_p = 0
 
@@ -1372,8 +1399,8 @@ class BranchBatch:
                     obs.a_words, obs.b_words, int(obs.kappa) & 3,
                     int(obs.a_words.ctypes.data), int(obs.b_words.ctypes.data),
                 )
-            eid, (_mx, _mz, mk, mx_p, mz_p) = self.store.get_or_compile_event(
-                (self.frame_id, "PEEK", q, pauli), _compile_peek
+            eid, (_mx, _mz, mk, mx_p, mz_p) = self.store.get_or_compile_pauli_event(
+                (self.frame_id, "M_OBS", ((q, pauli),), False), _compile_peek
             )
             if alive_idx is not None:
                 self.store._call_native_ptrs(
@@ -1419,12 +1446,15 @@ class BranchBatch:
                 des_arr[shots] = np.array([int(desired_bits[int(b)]) & 1 for b in shots], dtype=np.uint8)
             des_u8 = des_arr
 
-        def _compile_post() -> tuple[NDArray[np.uint64], NDArray[np.uint64], int]:
+        def _compile_post() -> tuple[NDArray[np.uint64], NDArray[np.uint64], int, int, int]:
             self._sync_U()
             obs = compile_pauli_product(self.U, [(q_int, pauli)])
-            return obs.a_words, obs.b_words, int(obs.kappa) & 3
-        eid, (mx, mz, mk) = self.store.get_or_compile_event(
-            (self.frame_id, "POST", q_int, pauli), _compile_post
+            return (
+                obs.a_words, obs.b_words, int(obs.kappa) & 3,
+                int(obs.a_words.ctypes.data), int(obs.b_words.ctypes.data),
+            )
+        eid, (mx, mz, mk, _mx_p, _mz_p) = self.store.get_or_compile_pauli_event(
+            (self.frame_id, "M_OBS", ((q_int, pauli),), False), _compile_post
         )
 
         fail_shot = self.store.batch_step_postselect(
@@ -1476,8 +1506,8 @@ class BranchBatch:
                     int(obs.a_words.ctypes.data), int(obs.b_words.ctypes.data),
                     int(kick.a_words.ctypes.data), int(kick.b_words.ctypes.data),
                 )
-            eid, (_mx, _mz, mk, _kx, _kz, mx_p, mz_p, kx_p, kz_p) = self.store.get_or_compile_event(
-                (self.frame_id, "URESET", q, pauli), _compile_ureset
+            eid, (_mx, _mz, mk, _kx, _kz, mx_p, mz_p, kx_p, kz_p) = self.store.get_or_compile_pauli_event(
+                (self.frame_id, "M_RST", q, pauli), _compile_ureset
             )
             want_one_q = np.ascontiguousarray(one_b[q], dtype=np.bool_)
             # Trace-preserving channel: log_mass stays UNCHANGED.

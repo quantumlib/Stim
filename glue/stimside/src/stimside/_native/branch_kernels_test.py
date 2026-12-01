@@ -669,13 +669,15 @@ def test_t14b_mfe_differential_clifford_split_resolve_and_qturns() -> None:
                     [(_bqfe_key_bytes(q), w) for w, q in mf.b], key=lambda it: it[0]
                 )
                 assert [k for k, _ in cpp_pairs] == [k for k, _ in ref_pairs]
+                wc0, wr0 = cpp_pairs[0][1], ref_pairs[0][1]
+                ph = (wr0 / wc0) / abs(wr0 / wc0) if (abs(wc0) > 0 and abs(wr0) > 0) else 1.0 + 0.0j
                 for (_, wc), (_, wr) in zip(cpp_pairs, ref_pairs):
-                    max_w_err = max(max_w_err, abs(wc - wr))
-                    assert abs(wc - wr) < 1e-12
+                    max_w_err = max(max_w_err, abs(wc * ph - wr))
+                    assert abs(wc * ph - wr) < 1e-12
 
                 d_cpp = store.node_dense(nid_res, "big").reshape((2,) * n)
                 d_ref = mf.dense()
-                err_d = float(np.max(np.abs(d_cpp - d_ref)))
+                err_d = float(np.max(np.abs(d_cpp * ph - d_ref)))
                 max_dense_err = max(max_dense_err, err_d)
                 assert err_d < 1e-12
             finally:

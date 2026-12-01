@@ -838,13 +838,16 @@ def test_differential_resolve_and_skip_clifford_vs_mfe() -> None:
             ref_pairs = sorted((_bqfe_key_bytes(qr), wr) for wr, qr in mf.b)
 
             assert [k for k, _ in got_pairs] == [k for k, _ in ref_pairs]
+            # IP8 content merging identifies states up to global phase; align one shared phase factor.
+            gw0, rw0 = got_pairs[0][1], ref_pairs[0][1]
+            ph = (rw0 / gw0) / abs(rw0 / gw0) if (abs(gw0) > 0 and abs(rw0) > 0) else 1.0 + 0.0j
             for (_, gw), (_, rw) in zip(got_pairs, ref_pairs):
-                max_w_dev = max(max_w_dev, abs(gw - rw))
+                max_w_dev = max(max_w_dev, abs(gw * ph - rw))
 
             # Dense comparison (axis q = qubit q in mfe.dense -> reshape to little-endian flat).
             ref_dense = mf.dense().reshape(-1, order="F")
             got_dense = store.node_dense(rid, endian="little")
-            max_amp_dev = max(max_amp_dev, float(np.max(np.abs(got_dense - ref_dense))))
+            max_amp_dev = max(max_amp_dev, float(np.max(np.abs(got_dense * ph - ref_dense))))
 
     assert max_w_dev < 1e-12, f"mfe diff max_w_dev={max_w_dev}"
     assert max_amp_dev < 1e-12, f"mfe diff max_amp_dev={max_amp_dev}"

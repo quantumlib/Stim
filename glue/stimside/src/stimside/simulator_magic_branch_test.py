@@ -2796,3 +2796,142 @@ def test_ip7_lazy_u_warm_zero_do_unitary_and_state_sync(monkeypatch: pytest.Monk
         assert abs(abs(np.vdot(psi_t, psi_b)) - 1.0) < 1e-10
     assert calls[0] > 0
 
+
+def test_v19_ip8_shared_pauli_keys_and_content_state_merging() -> None:
+    """V19 & D6: shared event key across MEAS/RESET/POST/URESET/PEEK and content-based state merging."""
+    # 1. Direct BranchStore: MEAS then URESET/POST/PEEK on same (nid, eid) creates no second state.
+    with bk.BranchStore(2) as store:
+        x_t = np.array([[1]], dtype=np.uint64)
+        z_t = np.zeros((1, 1), dtype=np.uint64)
+        k_t = np.zeros(1, dtype=np.uint8)
+        e_t = np.array([1], dtype=np.uint8)
+        n1 = store.step_rotations(0, 1, bk.MBR_KIND_T, 0, x_t, z_t, k_t, e_t)
+        mx = np.zeros(1, dtype=np.uint64)
+        mz = np.array([1], dtype=np.uint64)
+        p0_m, c0_m, c1_m, mt_m, _, _ = store.step_meas(n1, 10, bk.MBR_KIND_MEAS, mx, mz, 0)
+        nodes_after_meas = store.node_count
+        p0_u, c0_u, c1_u, mt_u, _, _ = store.step_meas(n1, 10, bk.MBR_KIND_URESET, mx, mz, 0)
+        p0_p, c0_p, c1_p, mt_p, _, _ = store.step_meas(n1, 10, bk.MBR_KIND_POST, mx, mz, 0)
+        p0_pk = store.step_peek(n1, 10, mx, mz, 0)
+        assert store.node_count == nodes_after_meas
+        assert (p0_u, c0_u, c1_u, mt_u) == (p0_m, c0_m, c1_m, mt_m)
+        assert (p0_p, c0_p, c1_p, mt_p) == (p0_m, c0_m, c1_m, mt_m)
+        assert p0_pk == pytest.approx(p0_m, abs=1e-15)
+        cnt = store.counters()
+        assert cnt["transitions_new"]["MEAS"] == 1
+        assert cnt["transitions_new"]["URESET"] == 0 and cnt["transitions_hit"]["URESET"] == 1
+        assert cnt["transitions_new"]["POST"] == 0 and cnt["transitions_hit"]["POST"] == 1
+        assert cnt["transitions_new"]["PEEK"] == 0 and cnt["transitions_hit"]["PEEK"] == 1
+
+    # 2. BranchBatch + MagicsideSimulator: M 0 followed by R 0, postselect, ureset, and peek on same
+    # pulled-back Pauli (even after H 1 changes frame_id without changing U^\dagger Z_0 U!) shares
+    # one pauli_eid and creates zero extra states or transitions_new on the same node.
+    store_sh = bb._SharedBranchStore(2)
+    batch = bb.BranchBatch(2, 8, store_sh)
+    rng = np.random.default_rng(1901)
+    batch.apply_unitary_group("H", (0,))
+    batch.apply_magic("T", (0,))
+    batch.apply_unitary_group("H", (0,))
+    pre_nid = batch.node.copy()
+    batch.measure_or_reset(((0, "Z"),), rng, is_reset=False)
+    c_after_m = store_sh.counters()
+    nodes_m = c_after_m["store_nodes"]
+    new_m = c_after_m["transitions_new"]["MEAS"]
+
+    batch.apply_unitary_group("H", (1,))  # changes frame_id, leaves pulled-back Z_0 invariant
+    batch.node[:] = pre_nid
+    batch.fx.fill(0)
+    batch.fz.fill(0)
+    batch.measure_or_reset((), rng, is_reset=True, reset_qubit=0, reset_basis="Z")
+    c_after_r = store_sh.counters()
+    assert c_after_r["store_nodes"] == nodes_m
+    assert c_after_r["transitions_new"]["MEAS"] == new_m
+    assert c_after_r["transitions_hit"]["MEAS"] > c_after_m["transitions_hit"]["MEAS"]
+
+    batch.node[:] = pre_nid
+    batch.fx.fill(0)
+    batch.fz.fill(0)
+    batch.postselect_pauli_batch(0, np.ones(8, dtype=np.bool_), np.zeros(8, dtype=np.uint8), "Z")
+    c_after_ps = store_sh.counters()
+    assert c_after_ps["store_nodes"] == nodes_m
+    assert c_after_ps["transitions_new"]["POST"] == 0
+    assert c_after_ps["transitions_hit"]["POST"] == 1
+
+    batch.node[:] = pre_nid
+    batch.fx.fill(0)
+    batch.fz.fill(0)
+    z_m = np.zeros((2, 8), dtype=np.bool_)
+    z_m[0, :] = True
+    batch.unmatched_noisy_reset(z_m, np.zeros((2, 8), dtype=np.bool_), rng, pauli="Z")
+    c_after_ur = store_sh.counters()
+    assert c_after_ur["store_nodes"] == nodes_m
+    assert c_after_ur["transitions_new"]["URESET"] == 0
+    assert c_after_ur["transitions_hit"]["URESET"] == 1
+
+    batch.node[:] = pre_nid
+    batch.fx.fill(0)
+    batch.fz.fill(0)
+    p1 = batch.peek_pauli_born_batch([0], "Z")
+    assert p1.shape == (1, 8)
+    c_after_pk = store_sh.counters()
+    assert c_after_pk["store_nodes"] == nodes_m
+    assert c_after_pk["transitions_new"]["PEEK"] == 0
+    assert c_after_pk["transitions_hit"]["PEEK"] == 1
+    assert len(store_sh.pauli_eids) == 1
+
+    # End-to-end circuit: M 0 followed immediately by R 0 uses 1 pauli_eid and creates no extra state for R 0.
+    circ_mr = stim.Circuit("R 0\nH 0\nI[T] 0\nH 0\nM 0\nR 0\n")
+    sim_mr = MagicsideSimulator(circ_mr, batch_size=32, seed=1903, _engine="branches", _probe=False)
+    sim_mr.run()
+    assert sim_mr._branch_store is not None
+    # Initial R 0 (Z_0 on |0>) and final M 0 + R 0 (U^\dagger Z_0 U = Z_0 after H;H) all share 1 pauli_eid!
+    assert len(sim_mr._branch_store.pauli_eids) == 1
+
+    # 3. D6 content-based state merging + independent transition peaks:
+    # Two paths returning to |000> (one with peak=1 via T then T_DAG, one with peak=2 via H;T;H;M)
+    # both merge into root node 0 without creating duplicate nodes or corrupting each other's peak/cap.
+    circ_d6 = stim.Circuit("""
+        R 0 1 2
+        H 0 1 2
+        I[T] 0
+        I[T_DAG] 0
+        H 0
+        M 0
+    """)
+    sim_d6 = MagicsideSimulator(circ_d6, batch_size=16, seed=1902, _engine="branches", _probe=False)
+    sim_d6.run()
+    assert sim_d6._branch_batch is not None
+    # After T then T_DAG, pending cancels -> merges right back to root node 0!
+    assert np.all(sim_d6._branch_batch.node == 0)
+    assert sim_d6._branch_counters()["store_nodes"] == 2  # only node 0 and node 1 (after T)
+
+    # High-peak transition merging onto root node 0 keeps its own peak and enforces lowered cap (V3).
+    with bk.BranchStore(6, max_components=64) as store:
+        x_ccz = np.array([[1], [2], [4], [3], [5], [6], [7]], dtype=np.uint64)
+        z_ccz = np.zeros((7, 1), dtype=np.uint64)
+        k_ccz = np.zeros(7, dtype=np.uint8)
+        e_ccz = np.array([1, 1, 1, 7, 7, 7, 1], dtype=np.uint8)
+        n1 = store.step_rotations(0, 1, bk.MBR_KIND_CCZ, 0, x_ccz, z_ccz, k_ccz, e_ccz)
+        n2 = store.step_rotations(n1, 2, bk.MBR_KIND_CCZ, 0, x_ccz << 3, z_ccz, k_ccz, e_ccz)
+        # Measuring X_0? Better: measure Z_0 (commutes with Z? No, x_ccz is X-type, so Z_0 anticommutes -> resolves 4 branches!)
+        mz0 = np.array([1], dtype=np.uint64)
+        mx0 = np.zeros(1, dtype=np.uint64)
+        # Apply batch_step_meas on 1 shot from n2 -> records peak == 4 even if post-state collapses!
+        fx = np.zeros((1, 1), dtype=np.uint64)
+        fz = np.zeros((1, 1), dtype=np.uint64)
+        nodes = np.array([n2], dtype=np.int64)
+        peaks = np.array([1], dtype=np.int16)
+        u = np.array([0.1], dtype=np.float64)
+        store.batch_step_meas(3, bk.MBR_KIND_MEAS, mx0, mz0, 0, u, fx, fz, nodes, peaks, update_log_mass=False)
+        assert int(peaks[0]) == 4
+        # Warm hit on same transition must STILL record peak == 4 and trip when cap lowered to 2!
+        nodes[:] = n2
+        peaks[:] = 1
+        store.batch_step_meas(3, bk.MBR_KIND_MEAS, mx0, mz0, 0, u, fx, fz, nodes, peaks, update_log_mass=False)
+        assert int(peaks[0]) == 4
+        store.set_max_components(2)
+        nodes[:] = n2
+        with pytest.raises(bk.BranchBudgetError):
+            store.batch_step_meas(3, bk.MBR_KIND_MEAS, mx0, mz0, 0, u, fx, fz, nodes, peaks, update_log_mass=False)
+
+
