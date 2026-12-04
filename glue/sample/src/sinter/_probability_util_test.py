@@ -275,6 +275,29 @@ def test_shot_error_rate_to_piece_error_rate_unions():
         0.010453280306648605,
         rtol=1e-5)
 
+    # Multi-observable rates below float64 machine epsilon should not underflow to 0.
+    np.testing.assert_allclose(
+        shot_error_rate_to_piece_error_rate(
+            shot_error_rate=1e-12,
+            pieces=100000,
+            values=2,
+        ),
+        1.00000000000075e-17,
+        rtol=1e-12)
+
+    np.testing.assert_allclose(
+        shot_error_rate_to_piece_error_rate(
+            shot_error_rate=1e-18,
+            pieces=100,
+            values=2,
+        ),
+        1e-20,
+        rtol=1e-12)
+
+    assert shot_error_rate_to_piece_error_rate(shot_error_rate=0.0, pieces=10, values=2) == 0.0
+    assert shot_error_rate_to_piece_error_rate(shot_error_rate=1.0, pieces=10, values=2) == 1.0
+    assert shot_error_rate_to_piece_error_rate(shot_error_rate=0.5, pieces=10, values=1) == 0.5
+
 
 def test_fit_repr():
     v = sinter.Fit(low=0.25, best=1, high=10)
