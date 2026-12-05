@@ -499,8 +499,11 @@ class CirqToStimHelper:
     def process_circuit_operation_into_repeat_block(self, op: cirq.CircuitOperation, tag: str) -> None:
         if self.flatten or op.repetitions == 1:
             moments = cirq.unroll_circuit_op(cirq.Circuit(op), deep=False, tags_to_check=None).moments
+            length_before = len(self.out)
             self.process_moments(moments)
-            self.out = self.out[:-1] # Remove a trailing TICK (to avoid double TICK)
+            # Strip trailing TICK added by process_moment (unless the unrolled op was empty or ended with REPEAT).
+            if len(self.out) > length_before and isinstance(self.out[-1], stim.CircuitInstruction) and self.out[-1].name == "TICK":
+                self.out = self.out[:-1]
             return
 
         child = CirqToStimHelper(tag_func=self.tag_func)

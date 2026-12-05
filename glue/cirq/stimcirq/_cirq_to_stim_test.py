@@ -453,3 +453,42 @@ def test_xor_feedback():
         CX rec[-4] 4 rec[-3] 4 rec[-2] 4 rec[-1] 4
         TICK
     """)
+
+
+def test_single_repetition_wrapper_preserves_terminal_repeat_block():
+    q = cirq.LineQubit(0)
+    body = cirq.FrozenCircuit(
+        cirq.Moment(cirq.X(q)),
+        cirq.Moment(cirq.measure(q, key="m")),
+    )
+    inner = cirq.CircuitOperation(body, repetitions=2, use_repetition_ids=False)
+    wrapped = cirq.CircuitOperation(
+        cirq.FrozenCircuit(cirq.Moment(inner)),
+        repetitions=1,
+        use_repetition_ids=False,
+    )
+    cirq_circuit = cirq.Circuit(wrapped)
+    converted = stimcirq.cirq_circuit_to_stim_circuit(cirq_circuit)
+    assert converted == stim.Circuit("""
+        REPEAT 2 {
+            X 0
+            TICK
+            M 0
+            TICK
+        }
+    """)
+    samples = converted.compile_sampler(seed=0).sample(1)[0].astype(int).tolist()
+    assert samples == [1, 0]
+
+    followed = stimcirq.cirq_circuit_to_stim_circuit(cirq.Circuit(wrapped, cirq.Moment(cirq.H(q))))
+    assert followed == stim.Circuit("""
+        REPEAT 2 {
+            X 0
+            TICK
+            M 0
+            TICK
+        }
+        H 0
+        TICK
+    """)
+
