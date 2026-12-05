@@ -161,6 +161,20 @@ class CompiledLeakageUint8Magic(CompiledLeakageUint8Coset):
             if op.tag == "CCZ" and self.unconditional_condition_on_U:
                 # Like an untagged Clifford gate: a triple is skipped in the shots where any of
                 # its three qubits is leaked.
+                if self._lean_paths:
+                    # One gather of the triples' rows serves the any-leaked test and the masks.
+                    leaked = None
+                    if alive is None or bool(alive.any()):
+                        leaked = self._state[qs] >= 2
+                    if leaked is not None and bool(
+                        leaked.any() if alive is None else (leaked & alive).any()
+                    ):
+                        sss.do_conditional_magic(
+                            op, qs, ~(leaked[0::3] | leaked[1::3] | leaked[2::3])
+                        )
+                    else:
+                        sss.emit_magic_op(op, qs)
+                    return
                 st_q = self._state[qs, :] if alive is None else self._state[qs][:, alive]
                 if (alive is None or bool(alive.any())) and np.any(st_q >= 2):
                     triples = [qs[i : i + 3] for i in range(0, len(qs), 3)]

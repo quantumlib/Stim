@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
-from typing import Any, Literal, NamedTuple, Sequence, cast
+from typing import Any, ClassVar, Literal, NamedTuple, Sequence, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -54,6 +54,43 @@ class _OpRec(NamedTuple):
     fast_unitary_ok: bool
     claimed: bool
     params: LeakageParams | None
+    # Row of each target (arity 1), or of each pair's two targets (arity 2), inside `q_check`.
+    # None if a target is classical or the instruction is not a one- or two-qubit gate or channel.
+    mask_rows: tuple[NDArray[np.intp], ...] | None = None
+
+
+class _LeanT1Plan(NamedTuple):
+    """A `LEAKAGE_TRANSITION_1` line with one input state and one outcome, for the lean path.
+
+    Leak line `(p, U-->k)` with k >= 2: `is_return` is False and `level` is k.
+    Return line `(1.0, k-->0)` with k >= 2: `is_return` is True, `level` is k and `p` is 1.0.
+    """
+
+    is_return: bool
+    targets: NDArray[np.intp]  # sorted, distinct
+    p: float
+    level: int
+
+
+class _LeanMeasPlan(NamedTuple):
+    """A `LEAKAGE_PROJECTION_Z` readout without error on unleaked qubits, for the lean path."""
+
+    targets: NDArray[np.intp]
+    inverted: tuple[bool, ...]
+    prob_read1: NDArray[np.float64]  # by leakage level; 0.0 where the tag names no probability
+    basis: Literal["X", "Y", "Z"]
+    bare_op: stim.CircuitInstruction
+
+
+_LEAN_MEAS_GATES = frozenset({"M", "MZ", "MX", "MY", "MR", "MRZ", "MRX", "MRY"})
+
+
+def _is_int_state(state: Any) -> bool:
+    return isinstance(state, (int, np.integer)) and not isinstance(state, bool)
+
+
+def _is_leaked_level(state: Any) -> bool:
+    return _is_int_state(state) and int(state) >= 2
 
 
 def _make_noise_spec(
@@ -142,6 +179,18 @@ class CompiledLeakageUint8Coset(CompiledOpHandler[BatchedLeakageSimulator]):
     _op_records: dict[stim.CircuitInstruction, _OpRec] = dataclasses.field(
         init=False, repr=False, compare=False)
     _op_rec_cfg: tuple[bool, bool] = dataclasses.field(init=False, repr=False, compare=False)
+    # Lean paths for the plain leakage instructions: a leak line `(p, U-->k)`, a return line
+    # `(1.0, k-->0)`, a readout without readout error, and the masks of untagged gates. Each makes
+    # the random draws of the general code in the same order, so seeded output does not depend on
+    # this switch (leakage_lean_paths_test.py). Tests set it to False on an instance to run the
+    # general code; it is not an option for users.
+    _lean_paths: ClassVar[bool] = True
+    _lean_t1_plans: dict[
+        stim.CircuitInstruction, tuple[LeakageTransition1Params, _LeanT1Plan | None]
+    ] = dataclasses.field(init=False, repr=False, compare=False)
+    _lean_meas_plans: dict[
+        stim.CircuitInstruction, tuple[LeakageMeasurementParams, _LeanMeasPlan | None]
+    ] = dataclasses.field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.claimed_ops_keys = set(self.ops_to_params.keys())
@@ -155,6 +204,7 @@ class CompiledLeakageUint8Coset(CompiledOpHandler[BatchedLeakageSimulator]):
 
     def _alloc_scratch(self, b_size: int) -> None:
         self._op_records, self._op_rec_cfg = {}, (self.unconditional_condition_on_U, self._fast_1q)
+        self._lean_t1_plans, self._lean_meas_plans = {}, {}
         sh = (self.num_qubits, b_size)
         for nm in (
             "depolarize", "pauli_X", "pauli_Y", "pauli_Z",
@@ -310,7 +360,17 @@ class CompiledLeakageUint8Coset(CompiledOpHandler[BatchedLeakageSimulator]):
             kind == _REC_MASK_UNIT_U and arity in (1, 2) and not has_cl and len(q_list) > 0
             and len(q_check) == len(q_list) and op_name not in _FAST_UNIT_SKIP
         )
-        return _OpRec(kind, arity, q_check, qs_arr, spp_terms, nspec, fast_u, claimed, params)
+        mask_rows: tuple[NDArray[np.intp], ...] | None = None
+        if arity in (1, 2) and not has_cl and len(q_check) > 0:
+            assert qs_arr is not None
+            row_of = {int(q): i for i, q in enumerate(q_check)}
+            mask_rows = tuple(
+                np.array([row_of[int(q)] for q in column], dtype=np.intp)
+                for column in qs_arr.reshape(-1, arity).T
+            )
+        return _OpRec(
+            kind, arity, q_check, qs_arr, spp_terms, nspec, fast_u, claimed, params, mask_rows
+        )
 
     def _build_op_record(
         self, op: stim.CircuitInstruction, claimed: bool, params: LeakageParams | None
@@ -381,6 +441,26 @@ class CompiledLeakageUint8Coset(CompiledOpHandler[BatchedLeakageSimulator]):
             )
             qc = rec.q_check
             alive = getattr(sss, "_alive", None)
+            rows = rec.mask_rows
+            if rows is not None and self._lean_paths:
+                # Lean path: one gather of the targets' rows serves the any-leaked test and the
+                # masks. Same masks as `_filter_targets_1q_mask` / `_filter_targets_2q_mask`.
+                assert qc is not None
+                if alive is not None and not bool(alive.any()):
+                    do_cond(op, None)
+                    return
+                leaked = self._state[qc] >= 2
+                if not bool(leaked.any() if alive is None else (leaked & alive).any()):
+                    do_cond(op, None)
+                    return
+                if rec.arity == 1:
+                    cm = ~leaked[rows[0]]
+                    if kind == _REC_MASK_CORR_U:
+                        cm[:] = cm.all(axis=0)
+                else:
+                    cm = ~(leaked[rows[0]] | leaked[rows[1]])
+                do_cond(op, cm)
+                return
             if (
                 qc is None
                 or len(qc) == 0
@@ -406,6 +486,157 @@ class CompiledLeakageUint8Coset(CompiledOpHandler[BatchedLeakageSimulator]):
                     if terms else np.zeros((0, sss.batch_size), dtype=np.bool_)
                 )
             do_cond(op, cm)
+
+    def _lean_t1_plan(
+        self, op: stim.CircuitInstruction, params: LeakageTransition1Params
+    ) -> _LeanT1Plan | None:
+        """The lean plan of a plain leak line or a plain return line, else None.
+
+        Cached on the instruction and its parameters. For a fused line that repeats a target,
+        `leakage_transition_1` calls itself with untagged copies of the instruction, so the same
+        instruction can arrive with the parameters of different lines.
+        """
+        entry = self._lean_t1_plans.get(op)
+        if entry is not None and entry[0] is params:
+            return entry[1]
+        plan: _LeanT1Plan | None = None
+        by_input = params.args_by_input_state
+        qs = [t.qubit_value for t in op.targets_copy()]
+        if len(by_input) == 1 and qs and None not in qs and len(set(qs)) == len(qs):
+            ((in_state, outcomes),) = by_input.items()
+            if len(outcomes) == 1:
+                out_state, p = outcomes[0]
+                targets = np.array(sorted(qs), dtype=np.intp)
+                if in_state == "U" and _is_leaked_level(out_state):
+                    plan = _LeanT1Plan(False, targets, float(p), int(out_state))
+                elif (
+                    _is_leaked_level(in_state) and _is_int_state(out_state)
+                    and int(out_state) == 0 and float(p) >= 1.0 - 1e-12
+                ):
+                    plan = _LeanT1Plan(True, targets, 1.0, int(in_state))
+        self._lean_t1_plans[op] = (params, plan)
+        return plan
+
+    def _lean_transition_1(
+        self, plan: _LeanT1Plan, tss: BatchedLeakageSimulator, alive: NDArray[np.bool_] | None
+    ) -> None:
+        """Run a plain leak or return line: the draws of the general code, no effect masks."""
+        targets, level = plan.targets, plan.level
+        st = self._state[targets]  # a copy: one row per target
+        if plan.is_return:
+            # Every cell at the leaked level goes to 0. There is no draw here, and the set-zero
+            # effect is one unmatched reset, as in `_apply_transition_effects`.
+            hit = st == level
+            if alive is not None:
+                hit &= alive
+            if not bool(hit.any()):
+                return
+            st[hit] = 0
+            self._state[targets] = st
+            set_zero = self._scratch_set_zero
+            set_zero.fill(False)
+            set_zero[targets] = hit
+            tss.do_unmatched_noisy_reset_z(set_zero, self._scratch_zero_mask)
+            return
+        # Leak line. The same two draws as `sample_batched_group_transitions`: how many cells are
+        # hit, then which, as ranks among the unleaked cells in row-major order of the targets.
+        p = plan.p
+        if p <= 0.0:
+            return
+        unleaked = st < 2
+        if alive is not None:
+            unleaked &= alive
+        n_unleaked = int(np.count_nonzero(unleaked))
+        if n_unleaked == 0:
+            return
+        n_hits = n_unleaked if p >= 1.0 - 1e-12 else int(tss.np_rng.binomial(n_unleaked, p))
+        if n_hits == 0:
+            return
+        if n_hits == n_unleaked:
+            st[unleaked] = level
+            self._state[targets] = st
+            return
+        cells = tss.np_rng.choice(n_unleaked, size=n_hits, replace=False)
+        if n_unleaked != st.size:
+            cells = np.flatnonzero(unleaked)[cells]  # rank among unleaked cells -> flat cell index
+        batch = st.shape[1]
+        self._state[targets[cells // batch], cells % batch] = level
+
+    def _lean_meas_plan(
+        self, op: stim.CircuitInstruction, params: LeakageMeasurementParams
+    ) -> _LeanMeasPlan | None:
+        """The lean plan of a readout that reads unleaked qubits without error, else None."""
+        entry = self._lean_meas_plans.get(op)
+        if entry is not None and entry[0] is params:
+            return entry[1]
+        plan: _LeanMeasPlan | None = None
+        probs = params.prob_for_input_state
+        raw = op.targets_copy()
+        qs = [t.qubit_value for t in raw]
+        if (
+            params.targets is None and op.name in _LEAN_MEAS_GATES
+            and 0 not in probs and 1 not in probs
+            and qs and None not in qs and len(set(qs)) == len(qs)
+        ):
+            prob_read1 = np.zeros(256, dtype=np.float64)
+            for leaked_level, prob in probs.items():
+                prob_read1[int(leaked_level)] = float(prob)
+            plan = _LeanMeasPlan(
+                np.array(qs, dtype=np.intp),
+                tuple(bool(t.is_inverted_result_target) for t in raw),
+                prob_read1, meas_basis(op.name), stim.CircuitInstruction(op.name, raw),
+            )
+        self._lean_meas_plans[op] = (params, plan)
+        return plan
+
+    def _lean_measurement(self, plan: _LeanMeasPlan, tss: BatchedLeakageSimulator) -> None:
+        """Read out with the calls and draws of the general code, on the leaked cells only."""
+        targets = plan.targets
+        alive = getattr(tss, "_alive", None)
+        levels = self._state[targets]  # a copy: one row per target
+        leaked = levels > 1
+        if alive is not None:
+            leaked &= alive
+        has_leaked = bool(leaked.any())
+        if has_leaked and not self.fast_leakage:
+            set_zero = self._scratch_set_zero
+            set_zero.fill(False)
+            set_zero[targets] = leaked
+            tss.do_unmatched_noisy_reset_z(set_zero, self._scratch_zero_mask, pauli=plan.basis)
+        tss._do_bare_instruction(plan.bare_op)
+        if not has_leaked:
+            return
+        # A leaked qubit reads 1 with the probability the tag gives for its level. The general
+        # code draws one uniform per cell of the instruction, or one per leaked cell when shots
+        # are parked; the lean path keeps both schedules.
+        num_m, batch = levels.shape
+        uniforms = None
+        read1 = None
+        if alive is None:
+            uniforms = tss.np_rng.random((num_m, batch))
+        else:
+            read1 = np.zeros((num_m, batch), dtype=np.bool_)
+            read1[leaked] = (
+                tss.np_rng.random(int(np.count_nonzero(leaked))) < plan.prob_read1[levels[leaked]]
+            )
+        for k in range(num_m):
+            row = leaked[k]
+            if not bool(row.any()):
+                continue
+            if uniforms is not None:
+                outcome = uniforms[k] < plan.prob_read1[levels[k]]
+            else:
+                assert read1 is not None
+                outcome = read1[k]
+            column = tss.measurement_column(-num_m + k)
+            tss.overwrite_measurement_column(
+                -num_m + k, np.where(row, outcome ^ plan.inverted[k], column)
+            )
+        depolarize = self._scratch_depolarize
+        depolarize.fill(False)
+        depolarize[targets] = leaked
+        tss.apply_pauli("X", depolarize, 0.5)
+        tss.apply_pauli("Z", depolarize, 0.5)
 
     def leakage_swap(self, op: stim.CircuitInstruction, tss: BatchedLeakageSimulator) -> None:
         """SWAP[LEAKAGE_SWAP]: SWAP the qubits in every shot, then swap leakage states."""
@@ -600,6 +831,20 @@ class CompiledLeakageUint8Coset(CompiledOpHandler[BatchedLeakageSimulator]):
         self, op: stim.CircuitInstruction, tss: BatchedLeakageSimulator,
         params: LeakageTransition1Params, *, _advance_step: bool = True,
     ) -> None:
+        if self._lean_paths:
+            plan = self._lean_t1_plan(op, params)
+            if plan is not None and tss.sync_rngs() is None and not (
+                tss.batch_size == 1 and tss.seed is not None
+            ):
+                if _advance_step:
+                    tss._next_step_meta(op)
+                alive = getattr(tss, "_alive", None)
+                if alive is None or bool(alive.any()):
+                    self._lean_transition_1(plan, tss, alive)
+                return
+        # The general code. For plain lines `_lean_transition_1` repeats its draws, those of
+        # `sample_batched_group_transitions`: change the two together
+        # (leakage_lean_paths_test.py compares them).
         raw_t = op.targets_copy()
         target_indices = [t.qubit_value if t.qubit_value is not None else t.value for t in raw_t]
         if _advance_step:
@@ -891,6 +1136,13 @@ class CompiledLeakageUint8Coset(CompiledOpHandler[BatchedLeakageSimulator]):
         tss: BatchedLeakageSimulator,
         params: LeakageMeasurementParams,
     ) -> None:
+        if self._lean_paths and params.targets is None and tss.sync_rngs() is None:
+            meas_plan = self._lean_meas_plan(op, params)
+            if meas_plan is not None:
+                self._lean_measurement(meas_plan, tss)
+                return
+        # The general code. For plain readouts `_lean_measurement` repeats its calls and draws:
+        # change the two together (leakage_lean_paths_test.py compares them).
         if params.targets:
             copies = split_fused_instruction(op, len(params.targets))
             if len(copies) > 1:
