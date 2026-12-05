@@ -1,9 +1,10 @@
 import stim  # type: ignore[import-untyped]
 
 from stimside.op_handlers.leakage_handlers.leakage_parameters import LeakageParams
-from stimside.op_handlers.leakage_handlers.tag_registry import parse_leakage_tag as _unified_parse_tag
-from stimside.op_handlers.leakage_handlers.tag_registry import _parse_leakage_in_circuit_recurse as _unified_parse_circuit
-
+from stimside.op_handlers.leakage_handlers.tag_registry import (
+    _parse_leakage_in_circuit_recurse as _unified_parse_circuit,
+    parse_leakage_tag as _unified_parse_tag,
+)
 
 def parse_leakage_tag(op: stim.CircuitInstruction) -> LeakageParams | None:
     """Parse a leakage tag for the tableau simulator."""

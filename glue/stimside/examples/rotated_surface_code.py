@@ -3,11 +3,13 @@ import dataclasses
 import stim
 import sinter
 
+from stimside.dem_generators.leakage_decoder import BaseDecoder
 from stimside.sampler_tableau import TablesideSampler
 from stimside.op_handlers.leakage_handlers.leakage_uint8_tableau import LeakageUint8
 
 DECODER_NAME = "pymatching"
-SAMPLER_NAME = "stimside:tableside:" + DECODER_NAME
+DEM_DECODER = BaseDecoder(decoder=DECODER_NAME)
+SAMPLER_NAME = DEM_DECODER.name
 
 @dataclasses.dataclass
 class TaskMetadata:
@@ -61,12 +63,6 @@ class TaskMetadata:
                             return_circuit.append(op)
                         else:
                             raise ValueError(f"Do not know what to do with measurement op {op.name}")
-                        
-                        # mpad_tag = "LEAKAGE_MEASUREMENT: (0.01, U) (0.99, 2):"
-                        # for target in op.targets_copy():
-                        #     mpad_tag += " " + str(target.value)
-                        # return_circuit.append(stim.CircuitInstruction("MPAD", [0 for _ in range(len(op.targets_copy()))], tag=mpad_tag))
-
                     elif op.name == "DEPOLARIZE1":
                         return_circuit.append(stim.CircuitInstruction(op.name, op.targets_copy(), [op.gate_args_copy()[0]/3]))
                     elif op.name == "DEPOLARIZE2":
@@ -77,9 +73,6 @@ class TaskMetadata:
                     loop_body = op.body_copy()
                     for _ in range(op.repeat_count):
                         return_circuit.append(_mod_circuit(loop_body))
-                else:
-                    return_circuit.append(op)
-                    print(op)
 
             return return_circuit
 
@@ -131,5 +124,5 @@ if __name__ == '__main__':
         max_shots=max_shots,
         max_errors=max_errors,
         decoders=[DECODER_NAME], 
-        custom_decoders={SAMPLER_NAME: TablesideSampler(op_handler)}
+        custom_decoders={SAMPLER_NAME: TablesideSampler(op_handler, DEM_DECODER)}
         )

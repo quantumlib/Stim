@@ -16,32 +16,26 @@ from stimside.op_handlers.leakage_handlers.leakage_parameters import (
     LeakageConditioningParams,
     LeakageMeasurementParams,
     LeakageControlledErrorParams,
+    LeakageSwapParams,
 )
 
 # --- PARSER HELPERS ---
 
-def _combine_conditioned_states(states: list[int | str]) -> list[int | str]:
-    if "U" in states:
-        new_states: list[int | str] = ["U"]
-        for st in states:
-            if isinstance(st, int):
-                if 1 < st < 10: new_states.append(st)
-                elif st < 0 or st > 9: raise ValueError(f"State {st} out of range 0-9.")
-            elif st != "U": raise ValueError("Invalid state element.")
-        return new_states
-    else:
-        new_states, qubit_states = [], []
-        for st in states:
-            if 1 < st < 10: new_states.append(st)
-            elif st in [0, 1]: qubit_states.append(st)
-            else: raise ValueError(f"State {st} out of range 0-9.")
-        if 0 in qubit_states and 1 in qubit_states: new_states.append("U")
-        else: new_states += qubit_states
-        return new_states
+def _combine_conditioned_states(states: list[int | str], name: str) -> list[int | str]:
+    for st in states:
+        if not (
+            st == "U"
+            or (isinstance(st, int) and not isinstance(st, bool) and 0 <= st <= 9)
+        ):
+            raise ValueError(
+                f"{name} has invalid state {st}, must be 'U' or an int between 0 and 9"
+            )
+    return list(dict.fromkeys(states))
 
-def _parse_list_of_states(args: str) -> set[str | int]:
+
+def _parse_list_of_states(args: str, name: str) -> tuple[str | int, ...]:
     states = [try_as_integer(st.strip()) for st in args.split()]
-    return set(_combine_conditioned_states(cast(list[int | str], states)))
+    return tuple(_combine_conditioned_states(cast(list[int | str], states), name))
 
 # --- TAG-SPECIFIC PARSER FUNCTIONS ---
 
@@ -53,11 +47,15 @@ def _parse_controlled_error(op: stim.CircuitInstruction, match: Any, sim: str) -
         a_parsed = [a[0]] + [s.strip() for s in a[1].split("-->")]
         if len(a_parsed) != 3: raise ValueError(f"Malformed transition '{a_parsed}' in {op.tag}.")
         p, state, pauli = float(a_parsed[0]), try_as_integer(a_parsed[1]), a_parsed[2]
-        if not isinstance(state, int) or state <= 1: raise ValueError(f"State must be >= 2, got {state}")
+        if not isinstance(state, int) or state <= 1 or state > 9:
+            raise ValueError(
+                f"{LeakageControlledErrorParams.name} has invalid state {state}, "
+                "must be a leaked state between 2 and 9"
+            )
         errors.append((p, state, cast(Literal["X", "Y", "Z"], pauli)))
     return LeakageControlledErrorParams(args=tuple(errors), from_tag=op.tag)
 
-def _parse_transition_1(op: stim.CircuitInstruction, match: Any, sim: str) -> LeakageTransition1Params:
+def _parse_transitions_1(op: stim.CircuitInstruction, match: Any) -> list[Any]:
     args_tuples = split_arguments(match.group("args"))
     transitions = []
     for a in args_tuples:
@@ -68,12 +66,14 @@ def _parse_transition_1(op: stim.CircuitInstruction, match: Any, sim: str) -> Le
         s0, s1 = try_as_integer(m.group("s0")), try_as_integer(m.group("s1"))
         transitions.append((p, s0, s1))
         if m.group("direction") == "<->": transitions.append((p, s1, s0))
-    return LeakageTransition1Params(args=cast(Any, tuple(transitions)), from_tag=op.tag)
+    return transitions
+
+def _parse_transition_1(op: stim.CircuitInstruction, match: Any, sim: str) -> LeakageTransition1Params:
+    return LeakageTransition1Params(args=cast(Any, tuple(_parse_transitions_1(op, match))), from_tag=op.tag)
 
 def _parse_transition_z(op: stim.CircuitInstruction, match: Any, sim: str) -> LeakageTransitionZParams:
-    # Use transition 1 logic but return Z params
-    res = _parse_transition_1(op, match, sim)
-    return LeakageTransitionZParams(args=cast(Any, res.args), from_tag=op.tag)
+    # Use transition 1 parsing (not its validation) but return Z params
+    return LeakageTransitionZParams(args=cast(Any, tuple(_parse_transitions_1(op, match))), from_tag=op.tag)
 
 def _parse_transition_2(op: stim.CircuitInstruction, match: Any, sim: str) -> LeakageTransition2Params:
     args_tuples = split_arguments(match.group("args"))
@@ -88,51 +88,58 @@ def _parse_transition_2(op: stim.CircuitInstruction, match: Any, sim: str) -> Le
         if m.group("direction") == "<->": transitions.append((p, (s2, s3), (s0, s1)))
     return LeakageTransition2Params(args=cast(Any, tuple(transitions)), from_tag=op.tag)
 
-def _parse_projection_z(op: stim.CircuitInstruction, match: Any, sim: str) -> LeakageMeasurementParams:
-    args_tuples = split_arguments(match.group("args"))
+def _parse_prob_states(op: stim.CircuitInstruction, args: str) -> tuple[tuple[float, Any], ...]:
     projections = []
-    for a in args_tuples:
-        if len(a) != 2: raise ValueError(f"Malformed argument '{a}' in tag '{op.tag}'.")
-        projections.append((float(a[0]), int(a[1])))
-    return LeakageMeasurementParams(args=tuple(projections), targets=None, from_tag=op.tag)
+    for a in split_arguments(args):
+        if len(a) != 2:
+            raise ValueError(f"Malformed argument '{a}' in tag '{op.tag}'.")
+        projections.append((float(a[0]), try_as_integer(a[1])))
+    return tuple(projections)
+
+def _parse_projection_z(op: stim.CircuitInstruction, match: Any, sim: str) -> LeakageMeasurementParams:
+    return LeakageMeasurementParams(
+        args=_parse_prob_states(op, match.group("args")), targets=None, from_tag=op.tag
+    )
 
 def _parse_measurement(op: stim.CircuitInstruction, match: Any, sim: str) -> LeakageMeasurementParams:
-    args, target_args = match.group("args"), match.group("targets")
-    projections = []
-    if args:
-        for a in split_arguments(args):
-            p, state = float(a[0]), try_as_integer(a[1])
-            if isinstance(state, str): raise ValueError(f"State {state} is not an integer.")
-            projections.append((p, state))
     return LeakageMeasurementParams(
-        args=tuple(projections), 
-        targets=tuple(parse_list_of_targets(target_args)), 
-        from_tag=op.tag
+        args=_parse_prob_states(op, match.group("args")),
+        targets=tuple(parse_list_of_targets(match.group("targets"))),
+        from_tag=op.tag,
     )
 
 def _parse_conditioned_self(op: stim.CircuitInstruction, match: Any, sim: str) -> LeakageConditioningParams:
-    states = _parse_list_of_states(match.group("args"))
-    return LeakageConditioningParams(args=(tuple(states),), from_tag=op.tag, targets=None)
+    if match.group("targets") or ":" in op.tag.split(":", 1)[1]:
+        raise ValueError(f"{match.group('name')} takes no ': targets', got '{op.tag}'.")
+    states = _parse_list_of_states(match.group("args"), match.group("name"))
+    return LeakageConditioningParams(args=(states,), from_tag=op.tag, targets=None)
 
 def _parse_conditioned_other(op: stim.CircuitInstruction, match: Any, sim: str) -> LeakageConditioningParams:
     args, targets = match.group("args"), match.group("targets")
     if not targets: raise ValueError("CONDITIONED_ON_OTHER tag needs to specify targets.")
-    states = _parse_list_of_states(args)
+    states = _parse_list_of_states(args, match.group("name"))
     return LeakageConditioningParams(
-        args=(tuple(states),), 
+        args=(states,), 
         from_tag=op.tag, 
         targets=tuple(parse_list_of_targets(targets))
     )
 
 def _parse_conditioned_pair(op: stim.CircuitInstruction, match: Any, sim: str) -> LeakageConditioningParams:
+    if match.group("targets") or ":" in op.tag.split(":", 1)[1]:
+        raise ValueError(f"{match.group('name')} takes no ': targets', got '{op.tag}'.")
     states: list[list[int | str]] = [[], []]
     for pair in split_arguments(match.group("args")):
-        if len(pair) != 2: raise ValueError(f"CONDITIONED_ON_PAIR must have pairs of states.")
+        if len(pair) != 2: raise ValueError("CONDITIONED_ON_PAIR must have pairs of states.")
         converted = [try_as_integer(s) for s in pair]
         for s in converted:
             if isinstance(s, str) and s != "U": raise ValueError(f"Invalid state {s}.")
         states[0].append(converted[0])
         states[1].append(converted[1])
     return LeakageConditioningParams(args=(tuple(states[0]), tuple(states[1])), from_tag=op.tag, targets=None)
+
+def _parse_swap(op: stim.CircuitInstruction, match: Any, sim: str) -> LeakageSwapParams:
+    if op.tag != "LEAKAGE_SWAP":
+        raise ValueError(f"LEAKAGE_SWAP takes no arguments, got tag '{op.tag}'.")
+    return LeakageSwapParams(from_tag=op.tag)
 
 
