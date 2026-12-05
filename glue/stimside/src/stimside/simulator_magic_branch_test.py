@@ -2968,3 +2968,267 @@ def test_v19_ip8_shared_pauli_keys_and_content_state_merging() -> None:
             store.batch_step_meas(3, bk.MBR_KIND_MEAS, mx0, mz0, 0, u, fx, fz, nodes, peaks, update_log_mass=False)
 
 
+# ---------------------------------------------------------------------------
+# Post-Audit Fix Round Tests (R1)
+# ---------------------------------------------------------------------------
+
+
+def _disjoint_ccz_circuit(k: int) -> stim.Circuit:
+    lines = [f"H {q}" for q in range(3 * k)]
+    lines += [f"I[CCZ] {3 * i} {3 * i + 1} {3 * i + 2}" for i in range(k)]
+    lines.append("MX 0")
+    return stim.Circuit("\n".join(lines))
+
+
+def test_r1_sampler_branch_probe_switches_and_default_cap_256(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1 (H1): MagicsideSampler in branch mode defaults to cap 256, warns once, and switches to terms."""
+    import sinter  # type: ignore[import-untyped]
+    from stimside import MagicsideSampler
+
+    rand_n10 = _random_t_cx(n=10, layers=12, p_t=0.25, seed=7, p_noise=0.002)
+    rand_n10_det = rand_n10.copy()
+    rand_n10_det.append("DETECTOR", [stim.target_rec(-1)])
+    rand_n10_det.append("OBSERVABLE_INCLUDE", [stim.target_rec(-2)], 0)
+    dem_n10 = stim.DetectorErrorModel("error(0.1) D0\nerror(0.1) L0")
+
+    # Reference term-engine results (both plain task and detector/observable task with non-zero errors).
+    monkeypatch.setattr(sm, "_BRANCH_ENGINE", False)
+    task_plain = sinter.Task(circuit=rand_n10, decoder="pymatching")
+    task_det = sinter.Task(
+        circuit=rand_n10_det, detector_error_model=dem_n10, decoder="pymatching"
+    )
+    st_t_plain = (
+        MagicsideSampler(batch_size=64, seed=5)
+        .compiled_sampler_for_task(task_plain)
+        .sample(128)
+    )
+    st_t_det = (
+        MagicsideSampler(batch_size=64, seed=5)
+        .compiled_sampler_for_task(task_det)
+        .sample(128)
+    )
+    assert st_t_det.shots == 128 and st_t_det.errors > 0 and st_t_det.discards == 0
+
+    sim_t_ref = MagicsideSimulator(rand_n10, batch_size=64, seed=5, _engine="terms")
+    sim_t_ref.run()
+    rec_t_batch0 = sim_t_ref.get_final_measurement_records().copy()
+    sim_t_ref.clear()
+    sim_t_ref.run()
+    rec_t_batch1 = sim_t_ref.get_final_measurement_records().copy()
+
+    # 1. Default MagicsideSampler in branch mode: cap 256, raise=False, 1 warning, switches to terms.
+    monkeypatch.setattr(sm, "_BRANCH_ENGINE", True)
+    comp = MagicsideSampler(batch_size=64, seed=5).compiled_sampler_for_task(task_plain)
+    assert comp.simulator._effective_branch_max_components() == 256
+    assert comp.simulator._branch_raise_on_limit is False
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        st_b = comp.sample(128)
+    eng_warns = [w for w in caught if issubclass(w.category, sm.MagicsideEngineWarning)]
+    assert len(eng_warns) == 1, f"expected 1 MagicsideEngineWarning, got {len(eng_warns)}"
+    assert "max_components=256" in str(eng_warns[0].message)
+    cnt = comp.simulator._branch_counters()
+    assert cnt["engine_used"] == "terms"
+    assert isinstance(cnt["probe"], dict) and cnt["probe"]["tripped"] is True
+    assert cnt["probe"]["limit"] == "max_components"
+    assert cnt["probe"]["limit_value"] == 256
+    assert (st_b.shots, st_b.errors, st_b.discards) == (
+        st_t_plain.shots,
+        st_t_plain.errors,
+        st_t_plain.discards,
+    )
+    assert np.array_equal(comp.simulator.get_final_measurement_records(), rec_t_batch1)
+
+    # Fresh 1-batch seeded run matches batch 0 of _engine="terms" bit-for-bit.
+    comp_one = MagicsideSampler(batch_size=64, seed=5).compiled_sampler_for_task(task_plain)
+    with warnings.catch_warnings(record=True) as caught_one:
+        warnings.simplefilter("always")
+        st_one = comp_one.sample(64)
+    assert len([w for w in caught_one if issubclass(w.category, sm.MagicsideEngineWarning)]) == 1
+    assert st_one.shots == 64
+    assert np.array_equal(comp_one.simulator.get_final_measurement_records(), rec_t_batch0)
+
+    # Non-zero error-count equality on detector/observable task.
+    comp_det = MagicsideSampler(batch_size=64, seed=5).compiled_sampler_for_task(task_det)
+    assert comp_det.simulator._effective_branch_max_components() == 256
+    assert comp_det.simulator._branch_raise_on_limit is False
+    with warnings.catch_warnings(record=True) as caught_det:
+        warnings.simplefilter("always")
+        st_b_det = comp_det.sample(128)
+    assert len([w for w in caught_det if issubclass(w.category, sm.MagicsideEngineWarning)]) == 1
+    assert comp_det.simulator._branch_counters()["engine_used"] == "terms"
+    assert (st_b_det.shots, st_b_det.errors, st_b_det.discards) == (
+        st_t_det.shots,
+        st_t_det.errors,
+        st_t_det.discards,
+    )
+
+    # 2. Explicit MagicsideSampler(max_components=64): cap 64, raise=False, warns/switches to terms.
+    comp_mc = MagicsideSampler(
+        batch_size=64, seed=5, max_components=64
+    ).compiled_sampler_for_task(task_plain)
+    assert comp_mc.simulator._effective_branch_max_components() == 64
+    assert comp_mc.simulator._branch_raise_on_limit is False
+    with warnings.catch_warnings(record=True) as caught_mc:
+        warnings.simplefilter("always")
+        st_mc = comp_mc.sample(64)
+    mc_warns = [w for w in caught_mc if issubclass(w.category, sm.MagicsideEngineWarning)]
+    assert len(mc_warns) == 1
+    assert "max_components=64" in str(mc_warns[0].message)
+    cnt_mc = comp_mc.simulator._branch_counters()
+    assert cnt_mc["engine_used"] == "terms"
+    assert cnt_mc["probe"]["limit"] == "max_components"
+    assert cnt_mc["probe"]["limit_value"] == 64
+    assert st_mc.shots == 64
+    assert np.array_equal(comp_mc.simulator.get_final_measurement_records(), rec_t_batch0)
+
+
+def test_r1_default_branch_cap_256_with_on_budget_exceeded_raise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1: Default branch cap stays 256 when only on_budget_exceeded='raise' is passed; explicit QueryBudget still honored."""
+    import sinter  # type: ignore[import-untyped]
+    from stimside import MagicsideSampler
+
+    ccz9 = _disjoint_ccz_circuit(9)  # 2^9 = 512 branches: strictly between 256 and 4096
+    rand_n10 = _random_t_cx(n=10, layers=12, p_t=0.25, seed=7, p_noise=0.002)
+    task_ccz9 = sinter.Task(circuit=ccz9, decoder="pymatching")
+    task_rand = sinter.Task(circuit=rand_n10, decoder="pymatching")
+
+    monkeypatch.setattr(sm, "_BRANCH_ENGINE", True)
+
+    # 1. Direct MagicsideSimulator with ONLY on_budget_exceeded="raise": cap is 256, raises on 512-branch ccz9 and rand_n10.
+    for label, circ in (("ccz9", ccz9), ("rand_n10", rand_n10)):
+        sim_r = MagicsideSimulator(
+            circ, batch_size=1, seed=5, on_budget_exceeded="raise", _engine="branches"
+        )
+        assert sim_r._effective_branch_max_components() == 256, label
+        assert sim_r._branch_raise_on_limit is True, label
+        with pytest.raises(QueryBudgetExceededError, match="max_components"):
+            sim_r.run()
+        cnt = sim_r._branch_counters()
+        assert cnt["engine_used"] == "branches", label
+        assert isinstance(cnt["probe"], dict) and cnt["probe"]["tripped"] is True, label
+        assert cnt["probe"]["limit"] == "max_components", label
+        assert cnt["probe"]["limit_value"] == 256, label
+        assert cnt["probe"]["observed"] > 256, label
+
+    # 2. MagicsideSampler(on_budget_exceeded="raise") (and alias "error"): cap is 256, raise=True, raises on ccz9 & rand_n10.
+    for obe_arg in ("raise", "error"):
+        comp_bare = MagicsideSampler(
+            on_budget_exceeded=obe_arg
+        ).compiled_sampler_for_task(task_ccz9)
+        assert comp_bare.simulator._effective_branch_max_components() == 256, obe_arg
+        assert comp_bare.simulator._branch_raise_on_limit is True, obe_arg
+        with pytest.raises(QueryBudgetExceededError, match="max_components"):
+            comp_bare.sample(1)
+        cnt_bare = comp_bare.simulator._branch_counters()
+        assert cnt_bare["engine_used"] == "branches", obe_arg
+        assert cnt_bare["probe"]["tripped"] is True, obe_arg
+        assert cnt_bare["probe"]["limit"] == "max_components", obe_arg
+        assert cnt_bare["probe"]["limit_value"] == 256, obe_arg
+        assert cnt_bare["probe"]["observed"] > 256, obe_arg
+
+    comp_rand_r = MagicsideSampler(
+        batch_size=16, seed=5, on_budget_exceeded="raise"
+    ).compiled_sampler_for_task(task_rand)
+    assert comp_rand_r.simulator._effective_branch_max_components() == 256
+    assert comp_rand_r.simulator._branch_raise_on_limit is True
+    with pytest.raises(QueryBudgetExceededError, match="max_components"):
+        comp_rand_r.sample(16)
+    cnt_rand_r = comp_rand_r.simulator._branch_counters()
+    assert cnt_rand_r["engine_used"] == "branches"
+    assert cnt_rand_r["probe"]["limit"] == "max_components"
+    assert cnt_rand_r["probe"]["limit_value"] == 256
+    assert cnt_rand_r["probe"]["observed"] > 256
+
+    # 3. Explicit MagicsideSampler(query_budget=QueryBudget(max_terms=64)): cap 64, raise=True, raises at cap 64.
+    comp_qb = MagicsideSampler(
+        batch_size=16, seed=5, query_budget=QueryBudget(max_terms=64)
+    ).compiled_sampler_for_task(task_rand)
+    assert comp_qb.simulator._effective_branch_max_components() == 64
+    assert comp_qb.simulator._branch_raise_on_limit is True
+    with pytest.raises(QueryBudgetExceededError, match="max_components"):
+        comp_qb.sample(16)
+    cnt_qb = comp_qb.simulator._branch_counters()
+    assert cnt_qb["engine_used"] == "branches"
+    assert cnt_qb["probe"]["tripped"] is True
+    assert cnt_qb["probe"]["limit"] == "max_components"
+    assert cnt_qb["probe"]["limit_value"] == 64
+    assert cnt_qb["probe"]["observed"] > 64
+
+
+def test_r1_sampler_eager_validation_and_default_term_engine_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1: Eager validation in MagicsideSampler.__init__ and default term-engine behavior remain unchanged."""
+    import sinter  # type: ignore[import-untyped]
+    from stimside import MagicsideSampler
+
+    # 1. Eager validation in MagicsideSampler.__init__ raises ValueError under both engine switches.
+    for branch_flag in (False, True):
+        monkeypatch.setattr(sm, "_BRANCH_ENGINE", branch_flag)
+        for bad_kw in (
+            {"max_components": 0},
+            {"max_components": True},
+            {"on_budget_exceeded": "ignore"},
+        ):
+            with pytest.raises(ValueError):
+                MagicsideSampler(**bad_kw)  # type: ignore[arg-type]
+
+    # 2. Default term-engine MagicsideSampler (_BRANCH_ENGINE=False) keeps existing behavior unchanged.
+    monkeypatch.setattr(sm, "_BRANCH_ENGINE", False)
+    rand_n10 = _random_t_cx(n=10, layers=12, p_t=0.25, seed=7, p_noise=0.002)
+    task_rand = sinter.Task(circuit=rand_n10, decoder="pymatching")
+    comp_t = MagicsideSampler(batch_size=64, seed=5).compiled_sampler_for_task(task_rand)
+    assert comp_t.simulator.query_budget is None
+    assert comp_t.simulator.max_components is None
+    assert comp_t.simulator.on_budget_exceeded == "raise"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        st_t = comp_t.sample(128)
+    assert not [w for w in caught if issubclass(w.category, sm.MagicsideEngineWarning)]
+    assert st_t.shots == 128 and st_t.discards == 0
+    assert comp_t.simulator._branch_requested is False
+    assert comp_t.simulator._branch_store is None
+    with pytest.raises(RuntimeError, match="stabilizer-branch mode"):
+        comp_t.simulator._branch_counters()
+
+    sim_ref = MagicsideSimulator(rand_n10, batch_size=64, seed=5, _engine="terms")
+    sim_ref.run()
+    sim_ref.clear()
+    sim_ref.run()
+    assert np.array_equal(
+        comp_t.simulator.get_final_measurement_records(),
+        sim_ref.get_final_measurement_records(),
+    )
+
+    circ_ccz = stim.Circuit(
+        "H 0 1 2\nI[CCZ] 0 1 2\nH 0 1 2\nM 0\nDETECTOR rec[-1]\nOBSERVABLE_INCLUDE(0) rec[-1]"
+    )
+    task_ccz = sinter.Task(
+        circuit=circ_ccz,
+        detector_error_model=stim.DetectorErrorModel("error(0.1) D0 L0"),
+        decoder="pymatching",
+    )
+    with pytest.raises(QueryBudgetExceededError):
+        MagicsideSampler(
+            batch_size=4, seed=5, max_components=1, on_budget_exceeded="error"
+        ).compiled_sampler_for_task(task_ccz).sample(4)
+    st_fb = (
+        MagicsideSampler(
+            backend="QUERY",
+            batch_size=4,
+            seed=5,
+            max_components=1,
+            on_budget_exceeded="fallback_stream",
+        )
+        .compiled_sampler_for_task(task_ccz)
+        .sample(4)
+    )
+    assert st_fb.shots == 4 and st_fb.discards == 0
+
+
+

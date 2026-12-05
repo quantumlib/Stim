@@ -689,6 +689,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         self.query_budget, self.max_components, self.on_budget_exceeded = resolve_budget(
             query_budget, max_components, on_budget_exceeded
         )
+        self._has_explicit_query_budget: bool = query_budget is not None
         self._branch_raise_on_limit: bool = (
             (on_budget_exceeded is not None and self.on_budget_exceeded == "raise")
             or query_budget is not None
@@ -851,7 +852,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
     def _effective_branch_max_components(self) -> int:
         if self.max_components is not None:
             return int(self.max_components)
-        if self.query_budget is not None:
+        if self._has_explicit_query_budget and self.query_budget is not None:
             return int(self.query_budget.max_terms)
         return _DEFAULT_BRANCH_MAX_COMPONENTS
 

@@ -93,7 +93,7 @@ class MagicsideSampler(SamplerBase):
             )
         if seed is not None:
             derived_seed(seed, 0)
-        qb, mc, obe = resolve_budget(query_budget, max_components, on_budget_exceeded)
+        _, mc, obe = resolve_budget(query_budget, max_components, on_budget_exceeded)
         self._early_stop = bool(_early_stop)
         self._sim_kwargs: dict[str, Any] = {
             "batch_size": self.batch_size,
@@ -102,9 +102,9 @@ class MagicsideSampler(SamplerBase):
             "m2d_reference_mode": parse_enum(m2d_reference_mode, M2D_MODES, "m2d_reference_mode", lower=True),
             "reference_sample": None if reference_sample is None else np.asarray(reference_sample, dtype=np.bool_).copy(),
             "fault_channels": tuple(fault_channels) if fault_channels is not None else None,
-            "query_budget": qb,
+            "query_budget": query_budget,
             "max_components": mc,
-            "on_budget_exceeded": obe,
+            "on_budget_exceeded": None if on_budget_exceeded is None else obe,
             "atol": validate_atol(atol),
         }
 
