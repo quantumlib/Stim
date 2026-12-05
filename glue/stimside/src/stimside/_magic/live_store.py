@@ -330,6 +330,7 @@ class LiveExpansions(Sequence[ShotExpansion]):
             raise ValueError(f"need batch_size >= 0, n_qubits >= 1, got {batch_size}, {n_qubits}")
         self.atol = _pq.validate_atol(atol)
         self.failed_shot: int | None = None
+        self._strict_cap: bool = False
         self._tables: OrderedDict[Any, Any] = OrderedDict()
         self._axes: OrderedDict[int, tuple[_me.OwnedAxis, Any]] = OrderedDict()
         self._engine: MagicBatchEngine | None = None
@@ -358,6 +359,7 @@ class LiveExpansions(Sequence[ShotExpansion]):
     def copy(self) -> LiveExpansions:
         """An independent store holding copies of the same shots."""
         new = type(self)(self.batch_size, self.n_qubits, self.atol)
+        new._strict_cap = self._strict_cap
         if self._engine is not None:  # no engine yet: every shot is still the zero state
             for b in range(self.batch_size):
                 new[b] = self[b]
@@ -490,7 +492,7 @@ class LiveExpansions(Sequence[ShotExpansion]):
     ) -> tuple[int, int]:
         """Apply compiled block per group of identical live shots; returns (groups, live)."""
         self.failed_shot = None
-        res = self.engine.apply_block(table, dedupe, max_components)
+        res = self.engine.apply_block(table, dedupe, max_components, strict_cap=self._strict_cap)
         fail = res.failure
         if fail is None:
             return res.groups, res.live

@@ -32,6 +32,7 @@ from stimside._magic.phase_qfe import (
     ImpossiblePostselectionError,
     K1_CANCEL_REL_TOL,
     ShotExpansion,
+    _ExpansionBudgetError,
     apply_compiled_block,
     apply_pauli,
     born_split_expansion,
@@ -192,7 +193,14 @@ def _execute_compiled_records(
     for rec in records:
         if isinstance(rec, CompiledOpenBlockRecord):
             if not zero_mass:
-                exp = apply_compiled_block(exp, rec.block, atol=atol)
+                try:
+                    exp = apply_compiled_block(
+                        exp, rec.block, atol=atol, max_components=max_components
+                    )
+                except _ExpansionBudgetError as exc:
+                    raise RuntimeError(
+                        f"Trajectory exceeded max_components={max_components} (got chi={exc.chi})"
+                    ) from exc
                 peak_chi, peak_d = max(peak_chi, exp.chi), max(peak_d, exp.d)
                 if max_components is not None and exp.chi > max_components:
                     raise RuntimeError(f"Trajectory exceeded max_components={max_components} (got chi={exp.chi})")

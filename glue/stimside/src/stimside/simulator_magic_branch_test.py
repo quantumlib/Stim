@@ -3860,6 +3860,265 @@ def test_r3_300_random_circuits_warm_cold_cap_symmetry(
     assert not mismatches, f"{len(mismatches)} warm/cold cap mismatches: {mismatches[:10]}"
 
 
+# ---------------------------------------------------------------------------
+# Post-Audit Fix Round Tests (R4 — Hand-Over Term Budget & Pre-Expansion Cap)
+# ---------------------------------------------------------------------------
+
+
+def _four_ccz_six_t_circuit() -> stim.Circuit:
+    """4 disjoint CCZ (chi=4096) + noise barrier + 6 commuting T (pauli_sum r=64 -> chi=262,144)."""
+    lines = ["H " + " ".join(str(q) for q in range(19) if q != 12)]
+    lines += [f"I[CCZ] {3 * i} {3 * i + 1} {3 * i + 2}" for i in range(4)]
+    lines.append("Z_ERROR(0.01) 12")
+    lines.append("I[T] 13 14 15 16 17 18")
+    lines.append("MX 0")
+    return stim.Circuit("\n".join(lines))
+
+
+def _r4_is_under_sanitizer() -> bool:
+    return (
+        "sanitize" in os.environ.get("CXX", "")
+        or bool(os.environ.get("ASAN_OPTIONS"))
+        or "libasan" in os.environ.get("LD_PRELOAD", "")
+    )
+
+
+def _run_r4_subprocess_probe(script: str, *, timeout: float = 30.0) -> dict[str, Any]:
+    src_dir = str(Path(__file__).resolve().parents[1])
+    env = {
+        **os.environ,
+        "PYTHONPATH": src_dir,
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "OMP_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "NUMEXPR_NUM_THREADS": "1",
+    }
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", script],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=timeout,
+        check=False,
+    )
+    assert proc.returncode == 0, f"subprocess rc={proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def test_r4_9_disjoint_ccz_default_handover_budget_fast_and_low_mem() -> None:
+    """R4 (Finding 15): 9 disjoint CCZ under default settings warns and raises dual-limit error in <1s and <1GB."""
+    import re
+
+    under_san = _r4_is_under_sanitizer()
+    time_bound = 10.0 if under_san else 1.0
+    rss_bound = (2 * 1024**3) if under_san else (1024**3)
+    ccz9 = _disjoint_ccz_circuit(9)
+
+    # 1. In-process at batch_size=16: 1 warning mentioning larger max_components, dual-limit error < 1s.
+    t0 = time.perf_counter()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sim = MagicsideSimulator(ccz9, batch_size=16, seed=5, _engine="branches")
+        with pytest.raises(QueryBudgetExceededError) as exc_info:
+            sim.run()
+    dt = time.perf_counter() - t0
+    assert dt < time_bound, f"ccz(9) B=16 took {dt:.3f}s (bound={time_bound:.1f}s)"
+    eng_warns = [w for w in caught if issubclass(w.category, sm.MagicsideEngineWarning)]
+    assert len(eng_warns) == 1, f"expected 1 MagicsideEngineWarning, got {len(eng_warns)}"
+    wmsg = str(eng_warns[0].message)
+    assert "max_components=256" in wmsg, wmsg
+    assert re.search(r"(larger|raise|higher)\s+max_components", wmsg, re.IGNORECASE), wmsg
+    emsg = str(exc_info.value)
+    assert "256" in emsg and "4096" in emsg, f"error must name both limits (256 and 4096): {emsg!r}"
+    cnt = sim._branch_counters()
+    assert cnt["engine_used"] == "terms"
+    assert isinstance(cnt["probe"], dict) and cnt["probe"]["tripped"] is True
+    assert cnt["probe"]["limit_value"] == 256
+
+    # 2. Clean fresh subprocess at batch_size=4096: < 1.0 s and VmHWM peak RSS < 1 GB.
+    sub_script = """
+import json, resource, time, warnings
+import stim
+from stimside import MagicsideSimulator, simulator_magic as sm
+from stimside._magic.query import QueryBudgetExceededError
+
+def _peak_rss_bytes():
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as fh:
+            for ln in fh:
+                if ln.startswith("VmHWM:"):
+                    return int(ln.split()[1]) * 1024
+    except OSError:
+        pass
+    return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024
+
+lines = [f"H {q}" for q in range(27)] + [f"I[CCZ] {3*i} {3*i+1} {3*i+2}" for i in range(9)] + ["MX 0"]
+ccz9 = stim.Circuit("\\n".join(lines))
+t0 = time.perf_counter()
+exc_type = None
+exc_msg = ""
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always")
+    try:
+        MagicsideSimulator(ccz9, batch_size=4096, seed=5, _engine="branches").run()
+    except Exception as exc:
+        exc_type = type(exc).__name__
+        exc_msg = str(exc)
+dt = time.perf_counter() - t0
+eng_warns = [str(w.message) for w in caught if issubclass(w.category, sm.MagicsideEngineWarning)]
+print(json.dumps({
+    "dt": dt,
+    "vm_hwm_bytes": _peak_rss_bytes(),
+    "exc_type": exc_type,
+    "exc_msg": exc_msg,
+    "warn_count": len(eng_warns),
+    "warn_msg": eng_warns[0] if eng_warns else "",
+}))
+"""
+    res = _run_r4_subprocess_probe(sub_script, timeout=30.0)
+    assert res["exc_type"] == "QueryBudgetExceededError", res
+    assert "256" in res["exc_msg"] and "4096" in res["exc_msg"], res
+    assert res["warn_count"] == 1, res
+    assert "max_components=256" in res["warn_msg"], res
+    assert re.search(r"(larger|raise|higher)\s+max_components", res["warn_msg"], re.IGNORECASE), res
+    assert res["dt"] < time_bound, f"ccz(9) B=4096 took {res['dt']:.3f}s (bound={time_bound:.1f}s)"
+    assert res["vm_hwm_bytes"] < rss_bound, (
+        f"ccz(9) B=4096 VmHWM={res['vm_hwm_bytes'] / (1024**2):.1f} MiB >= {rss_bound / (1024**2):.1f} MiB"
+    )
+
+
+def test_r4_pre_fanout_pauli_sum_and_direct_term_budget_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4: pre-fanout pauli_sum cap (4 CCZ + 6 T) and pre-expansion cap on all direct term paths (<1s, <1GB)."""
+    under_san = _r4_is_under_sanitizer()
+    time_bound = 10.0 if under_san else 1.0
+    rss_bound = (2 * 1024**3) if under_san else (1024**3)
+    c_4ccz_6t = _four_ccz_six_t_circuit()
+    ccz9 = _disjoint_ccz_circuit(9)
+
+    # 1. Pre-fanout pauli_sum guard in-process at batch_size=256 (< 1.0 s).
+    t0 = time.perf_counter()
+    with pytest.raises(QueryBudgetExceededError) as exc_ps:
+        MagicsideSimulator(
+            c_4ccz_6t,
+            batch_size=256,
+            seed=5,
+            max_components=4096,
+            on_budget_exceeded="raise",
+            _engine="terms",
+        ).run()
+    dt_ps = time.perf_counter() - t0
+    assert dt_ps < time_bound, f"4ccz+6t B=256 took {dt_ps:.3f}s (bound={time_bound:.1f}s)"
+    assert "4096" in str(exc_ps.value)
+
+    # 2. Pre-fanout pauli_sum guard in fresh subprocess at batch_size=4096 (< 1.0 s, VmHWM < 1 GB; was 24 GiB OOM!).
+    sub_ps = """
+import json, resource, time
+import stim
+from stimside import MagicsideSimulator
+
+def _peak_rss_bytes():
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as fh:
+            for ln in fh:
+                if ln.startswith("VmHWM:"):
+                    return int(ln.split()[1]) * 1024
+    except OSError:
+        pass
+    return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) * 1024
+
+lines = ["H " + " ".join(str(q) for q in range(19) if q != 12)]
+lines += [f"I[CCZ] {3*i} {3*i+1} {3*i+2}" for i in range(4)]
+lines += ["Z_ERROR(0.01) 12", "I[T] 13 14 15 16 17 18", "MX 0"]
+c = stim.Circuit("\\n".join(lines))
+t0 = time.perf_counter()
+exc_type = None
+exc_msg = ""
+try:
+    MagicsideSimulator(
+        c, batch_size=4096, seed=5, max_components=4096, on_budget_exceeded="raise", _engine="terms"
+    ).run()
+except Exception as exc:
+    exc_type = type(exc).__name__
+    exc_msg = str(exc)
+dt = time.perf_counter() - t0
+print(json.dumps({"dt": dt, "vm_hwm_bytes": _peak_rss_bytes(), "exc_type": exc_type, "exc_msg": exc_msg}))
+"""
+    res_ps = _run_r4_subprocess_probe(sub_ps, timeout=30.0)
+    assert res_ps["exc_type"] == "QueryBudgetExceededError", res_ps
+    assert "4096" in res_ps["exc_msg"], res_ps
+    assert res_ps["dt"] < time_bound, f"4ccz+6t B=4096 took {res_ps['dt']:.3f}s (bound={time_bound:.1f}s)"
+    assert res_ps["vm_hwm_bytes"] < rss_bound, (
+        f"4ccz+6t B=4096 VmHWM={res_ps['vm_hwm_bytes'] / (1024**2):.1f} MiB >= {rss_bound / (1024**2):.1f} MiB"
+    )
+
+    # 3. Direct term engine on 9 disjoint CCZ with max_components=4096 across engine, list fallback, and SELECTOR.
+    for label, live_eng, fault_mode, bsz in (
+        ("live_store_engine", True, "DIRECT", 16),
+        ("python_list_fallback", False, "DIRECT", 16),
+        ("compiled_selector", True, "SELECTOR", 4),
+    ):
+        monkeypatch.setattr(sm, "_LIVE_STORE_ENGINE", live_eng)
+        t0 = time.perf_counter()
+        with pytest.raises(QueryBudgetExceededError) as exc_d:
+            MagicsideSimulator(
+                ccz9,
+                batch_size=bsz,
+                seed=5,
+                fault_mode=fault_mode,
+                max_components=4096,
+                on_budget_exceeded="raise",
+                _engine="terms",
+            ).run()
+        dt_d = time.perf_counter() - t0
+        assert dt_d < time_bound, f"{label} took {dt_d:.3f}s (bound={time_bound:.1f}s)"
+        assert "4096" in str(exc_d.value), label
+        # Pre-expansion abort stops at step 4 (chi=32768), never expanding to 8^8=16,777,216 terms.
+        assert "16777216" not in str(exc_d.value), f"{label} expanded past pre-expansion cap: {exc_d.value}"
+
+
+def test_r4_mid_sampling_switch_handover_budget_and_unbudgeted_term_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R4: mid-sampling switch honors handover budget (naming both limits); unbudgeted & manual-override term runs stay uncapped."""
+    # 1. Mid-sampling switch hand-over exceeding handover budget (2 disjoint CCZ: 4 branches > 2, 64 terms > 16).
+    ccz2 = _disjoint_ccz_circuit(2)
+    monkeypatch.setattr(sm, "_DEFAULT_HANDOVER_TERM_MAX_COMPONENTS", 16)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sim_sw = MagicsideSimulator(
+            ccz2, batch_size=4, seed=5, max_components=2, _engine="branches", _probe=False
+        )
+        with pytest.raises(QueryBudgetExceededError) as exc_sw:
+            sim_sw.run()
+    sw_warns = [w for w in caught if issubclass(w.category, sm.MagicsideEngineWarning)]
+    assert len(sw_warns) == 1
+    emsg = str(exc_sw.value)
+    assert "2" in emsg and "16" in emsg, f"switch handover error must name both limits (2 and 16): {emsg!r}"
+    monkeypatch.undo()
+
+    # 2. Unbudgeted direct term engine on 5 disjoint CCZ (chi=32,768 > 4096) completes without error.
+    ccz5 = _disjoint_ccz_circuit(5)
+    sim_t = MagicsideSimulator(ccz5, batch_size=1, seed=5, _engine="terms")
+    sim_t.run()
+    rec_t = sim_t.get_final_measurement_records()
+    assert rec_t.shape == (1, 1)
+
+    # 3. Manual _engine_override="terms"; clear() on branch-requested simulator (no probe trip or switch)
+    #    must NOT enforce the 4096 handover budget!
+    sim_man = MagicsideSimulator(ccz5, batch_size=1, seed=5, _engine="branches", _probe=False)
+    assert sim_man._branch_requested is True
+    sim_man._engine_override = "terms"
+    sim_man.clear()
+    sim_man.run()
+    rec_man = sim_man.get_final_measurement_records()
+    assert rec_man.shape == (1, 1)
+    assert np.array_equal(rec_man, rec_t)
+
+
+
 
 
 

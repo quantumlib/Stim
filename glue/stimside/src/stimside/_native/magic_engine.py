@@ -735,7 +735,7 @@ class MagicBatchEngine:
         return rep
 
     def apply_block(
-        self, block: BlockTable, dedupe: bool, max_components: int | None
+        self, block: BlockTable, dedupe: bool, max_components: int | None, *, strict_cap: bool = False
     ) -> BlockResult:
         """`apply_compiled_block(check_unitary=True)` per group of identical shots."""
         nw, n_axes = self.n_words, int(block.axes_kappa.shape[0])
@@ -752,7 +752,8 @@ class MagicBatchEngine:
         mode = _int32_value(block.mode, "block mode")
         mc = _MAX_SIZE if max_components is None else as_integer(max_components, "max_components")
         mc = min(max(mc, -1), _MAX_SIZE)
-        g_re, g_im, dd = float(block.g_re), float(block.g_im), int(bool(dedupe))
+        g_re, g_im = float(block.g_re), float(block.g_im)
+        dd = int(bool(dedupe)) | (2 if (strict_cap and max_components is not None) else 0)
         with self._section():
             bad = self._lib.mbe_apply_block(
                 self._h(), mode, n_steps, n_axes, g_re, g_im, *(addr(x) for x in t), dd, mc,

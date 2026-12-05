@@ -1117,15 +1117,29 @@ def _validate_compiled_block(block: CompiledPauliBlock, n_qubits: int | None) ->
             raise ValueError(f"Unsupported step in CompiledPauliBlock: {step!r}")
 
 
+class _ExpansionBudgetError(RuntimeError):
+    """Internal error raised when a block expansion exceeds `max_components`."""
+
+    def __init__(self, max_components: int, chi: int) -> None:
+        self.max_components = max_components
+        self.chi = chi
+        super().__init__(f"Expansion exceeded max_components={max_components} (got chi={chi})")
+
+
 def _execute_sequential_steps(
     cur: ShotExpansion,
     steps: Sequence[CompiledPauliBlockStep | CompiledPauliBlock],
     *,
     tol: float,
+    max_components: int | None = None,
 ) -> ShotExpansion:
     for step in steps:
         if isinstance(step, CompiledPauliBlock):
-            cur = apply_compiled_block(cur, step, check_unitary=False, atol=tol)
+            cur = apply_compiled_block(
+                cur, step, check_unitary=False, atol=tol, max_components=max_components
+            )
+            if max_components is not None and cur.chi > max_components:
+                raise _ExpansionBudgetError(max_components, cur.chi)
         elif step.kind == "P1":
             cur = apply_pauli(cur, *step.paulis[0])
         elif step.kind == "P2":
@@ -1137,8 +1151,12 @@ def _execute_sequential_steps(
                 cur, *step.paulis[0], sign=step.sign, merge=True,
                 check_unitary=False, atol=tol,
             )
+            if max_components is not None and cur.chi > max_components:
+                raise _ExpansionBudgetError(max_components, cur.chi)
         elif step.kind == "N2":
             cur = apply_ccz(cur, step.paulis, merge=True, check_unitary=False, atol=tol)
+            if max_components is not None and cur.chi > max_components:
+                raise _ExpansionBudgetError(max_components, cur.chi)
         else:
             raise ValueError(f"Unknown step kind: {step.kind!r}")
     return merge_frames(cur)
@@ -1150,6 +1168,7 @@ def apply_compiled_block(
     *,
     check_unitary: bool | None = None,
     atol: float | None = None,
+    max_components: int | None = None,
 ) -> ShotExpansion:
     """`N3`: Execute a `CompiledPauliBlock` (`pauli_sum` or `sequential` mode)."""
     if atol is not None:
@@ -1171,16 +1190,23 @@ def apply_compiled_block(
     if block.mode == "pauli_sum" and not block.is_identity:
         assert block.coeffs is not None and block.a_words is not None and block.b_words is not None and block.kappas is not None
         nz = np.flatnonzero(np.abs(block.coeffs) > 0.0)
-        return _branch_pauli_sum_shot(
+        out = _branch_pauli_sum_shot(
             expansion, np.asarray(g_sc * block.coeffs[nz], dtype=np.complex128),
             block.a_words[nz], block.b_words[nz], block.kappas[nz],
             merge=True, check_unitary=do_check,
             pre_norm=pre_norm, tol=tol, op_name="apply_compiled_block",
         )
+        if max_components is not None and out.chi > max_components:
+            raise _ExpansionBudgetError(max_components, out.chi)
+        return out
 
     out = expansion.copy()
     out.weights *= g_sc
-    out = merge_frames(out) if block.is_identity else _execute_sequential_steps(out, block.steps, tol=tol)
+    out = (
+        merge_frames(out)
+        if block.is_identity
+        else _execute_sequential_steps(out, block.steps, tol=tol, max_components=max_components)
+    )
     if do_check:
         check_unitary_norm(pre_norm, out.norm_sq(), tol, "apply_compiled_block")
     return out

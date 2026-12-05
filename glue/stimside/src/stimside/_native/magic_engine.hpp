@@ -657,7 +657,7 @@ inline void scale_in_place(EngineShot& s, double gr, double gi) noexcept {
 }
 
 bool sequential_block(const MagicBatchEngine& e, BlockScratch& sc, const BlockJob& j,
-                      FactorError& err) {
+                      bool strict_cap, int64_t max_chi, FactorError& err) {
     EngineShot& s = sc.work;
     scale_in_place(s, j.g_re, j.g_im);
     for (size_t i = 0; i < j.kind.size(); ++i) {
@@ -667,6 +667,11 @@ bool sequential_block(const MagicBatchEngine& e, BlockScratch& sc, const BlockJo
             : k == kStepP2 ? quarter_turn_step(e, sc, ax, j.sign[i], err, false)
             : branch_step(e, sc, j, i, err);
         if (!ok) return false;
+        if (strict_cap && (k == kStepN1 || k == kStepN2)
+            && (max_chi < 0 || s.chi > static_cast<uint64_t>(max_chi))) {
+            set_error(err, kErrMaxComponents, kOpBlock, static_cast<int64_t>(s.chi));
+            return false;
+        }
     }
     return merge_step(e, sc, err);
 }
@@ -736,7 +741,7 @@ bool pauli_sum_block(const MagicBatchEngine& e, BlockScratch& sc, const BlockJob
 
 // apply_compiled_block(check_unitary=True) on the staged shot `sc.work` (chi > 0).
 bool block_on_shot(const MagicBatchEngine& e, BlockScratch& sc, const BlockJob& j,
-                   FactorError& err) {
+                   bool strict_cap, int64_t max_chi, FactorError& err) {
     EngineShot& s = sc.work;
     if (!all_finite(s.w.data(), 2 * s.chi)) {
         return set_error(err, kErrNonFiniteWeights, kOpBlock), false;
@@ -744,33 +749,43 @@ bool block_on_shot(const MagicBatchEngine& e, BlockScratch& sc, const BlockJob& 
     const double pre = shot_norm_sq(e, s, sc);
     if (!std::isfinite(pre)) return set_error(err, kErrNonFiniteNorm, kOpBlock), false;
     if (j.mode == 0) return pauli_sum_block(e, sc, j, pre, err);
-    if (!sequential_block(e, sc, j, err)) return false;
+    if (!sequential_block(e, sc, j, strict_cap, max_chi, err)) return false;
     const double post = norm_sq_pairwise(s.w.data(), s.chi);
     if (unitary_ok(pre, post, e.atol)) return true;
     return set_error(err, kErrUnitarity, kOpBlock, 0, 0, pre, post), false;
 }
 
 // Runs the block on every group in order. -1 ok, else the first shot of the group that failed
-// (earlier groups are fully updated, it and later ones are not; for the max_components error the
-// failing group is updated too). `info` = {groups, live shots}.
-int64_t run_block_groups(MagicBatchEngine& e, const BlockJob& j, bool dedupe, int64_t max_chi,
-                         FactorError& err, int64_t* info) {
+// (earlier groups are fully updated, it and later ones are not; when `strict_cap` is false, for
+// the max_components error the failing group is updated first, matching legacy reference tests).
+// `info` = {groups, live shots}.
+int64_t run_block_groups(MagicBatchEngine& e, const BlockJob& j, bool dedupe, bool strict_cap,
+                         int64_t max_chi, FactorError& err, int64_t* info) {
     const std::vector<std::vector<size_t>> groups = partition_shots(e, dedupe);
     info[0] = static_cast<int64_t>(groups.size()), info[1] = 0;
     for (const auto& g : groups) info[1] += static_cast<int64_t>(g.size());
     BlockScratch sc;
     for (const auto& g : groups) {
         sc.work = e.shots[g[0]];
-        if (!block_on_shot(e, sc, j, err)) return static_cast<int64_t>(g[0]);
+        if (!block_on_shot(e, sc, j, strict_cap, max_chi, err)) return static_cast<int64_t>(g[0]);
+        if (strict_cap) {
+            const uint64_t chi = sc.work.chi;
+            if (max_chi < 0 || chi > static_cast<uint64_t>(max_chi)) {
+                set_error(err, kErrMaxComponents, kOpBlock, static_cast<int64_t>(chi));
+                return static_cast<int64_t>(g[0]);
+            }
+        }
         std::vector<EngineShot> copies;  // every copy is made before any shot is touched
         copies.reserve(g.size() - 1);
         for (size_t k = 1; k < g.size(); ++k) copies.push_back(sc.work);
         std::swap(e.shots[g[0]], sc.work);
         for (size_t k = 1; k < g.size(); ++k) std::swap(e.shots[g[k]], copies[k - 1]);
-        const uint64_t chi = e.shots[g[0]].chi;  // `chi > cap`: a negative cap is always exceeded
-        if (max_chi < 0 || chi > static_cast<uint64_t>(max_chi)) {
-            set_error(err, kErrMaxComponents, kOpBlock, static_cast<int64_t>(chi));
-            return static_cast<int64_t>(g[0]);
+        if (!strict_cap) {
+            const uint64_t chi = e.shots[g[0]].chi;  // `chi > cap`: a negative cap is always exceeded
+            if (max_chi < 0 || chi > static_cast<uint64_t>(max_chi)) {
+                set_error(err, kErrMaxComponents, kOpBlock, static_cast<int64_t>(chi));
+                return static_cast<int64_t>(g[0]);
+            }
         }
     }
     return -1;
@@ -1560,7 +1575,11 @@ int64_t mbe_apply_block(
         };
         if (build_block_job(*e, raw, job) != 0) return -2;
         FactorError err;
-        const int64_t bad = run_block_groups(*e, job, dedupe != 0, max_components, err, out_info);
+        const bool do_dedupe = (dedupe & 1) != 0;
+        const bool strict_cap = (dedupe & 2) != 0;
+        const int64_t bad = run_block_groups(
+            *e, job, do_dedupe, strict_cap, max_components, err, out_info
+        );
         if (bad >= 0) {
             out_err[0] = err.kind, out_err[1] = err.op, out_err[2] = err.aux, out_err[3] = err.aux2;
             out_errd[0] = err.pre, out_errd[1] = err.post;

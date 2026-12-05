@@ -55,7 +55,8 @@ from stimside._magic.sparse_noise import (
 from stimside._magic.statevector import extract_data_expansion, reconstruct_statevector
 from stimside._magic.trajectory import prepare_run_maps, run_direct, run_selector
 from stimside._magic.phase_qfe import (
-    DEFAULT_ATOL, ImpossiblePostselectionError, K1_CANCEL_REL_TOL, ShotExpansion, apply_compiled_block, apply_pauli,
+    DEFAULT_ATOL, ImpossiblePostselectionError, K1_CANCEL_REL_TOL, ShotExpansion,
+    _ExpansionBudgetError, apply_compiled_block, apply_pauli,
     apply_quarter_turn, measure_expansion, measure_expansions_batch, project_diagonal,
     validate_atol,
 )
@@ -118,6 +119,7 @@ _BRANCH_ENGINE: bool | None = _parse_branch_engine_env(_BRANCH_ENGINE_RAW)
 _BRANCH_STORE_MAX_NODES: int = _BB_MAX_NODES
 _BRANCH_STORE_MAX_BYTES: int = _BB_MAX_BYTES
 _DEFAULT_BRANCH_MAX_COMPONENTS: int = 256
+_DEFAULT_HANDOVER_TERM_MAX_COMPONENTS: int = 4096
 _DEFAULT_PROBE_WORK_LIMIT: int = 1_500_000
 _PROBE_TARGET_SHOTS: int = 1000
 _MAX_SWITCHED_BATCHES_BEFORE_STAY: int = 8
@@ -1529,7 +1531,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                 f"stabilizer-branch engine stopped in its probe at instruction {instr_idx} "
                 f"({instr_str}): {observed_val} branches exceed max_components={limit_val}. "
                 f"This circuit is outside its regime; running the term engine instead. "
-                f'Pass _engine="terms" to skip the probe.'
+                f'A larger max_components may keep the branch engine; pass _engine="terms" to skip the probe.'
             )
         warnings.warn(msg, MagicsideEngineWarning, stacklevel=3)
         self._branch_frozen_counters = self._live_branch_counters_dict()
@@ -1624,7 +1626,8 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                 warnings.warn(
                     f"stabilizer-branch engine switched {self._switched_batches} batches to the "
                     f"term engine; staying on the term engine in lockstep mode for the remaining "
-                    f'batches. Pass _engine="terms" to avoid branch-mode overhead.',
+                    f'batches. A larger max_components may keep the branch engine; pass _engine="terms" '
+                    f"to avoid branch-mode overhead.",
                     MagicsideEngineWarning,
                     stacklevel=3,
                 )
@@ -1761,12 +1764,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                 else compile_direct(self.circuit, fault_channels=fc, ir=cached_ir)
             )
         plan = self._compiled_stream_plan
-        mc_cap = (
-            self.max_components
-            if self.on_budget_exceeded == "raise"
-            and not (self._branch_requested and not self._branch_raise_on_limit)
-            else None
-        )
+        mc_cap, is_handover = self._term_mc_cap()
         recs = np.zeros((self.batch_size, plan.num_measurements), dtype=np.bool_)
         exps, tabs, sel_bits = [], [], []
         for s in range(self.batch_size):
@@ -1794,7 +1792,10 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                 sel_bits.append(np.zeros(plan.num_selector_qubits, dtype=np.bool_) if isinstance(plan, SelectorPlan) else None)
             except RuntimeError as exc:
                 if mc_cap is not None and "max_components" in str(exc):
-                    raise QueryBudgetExceededError(str(exc)) from exc
+                    err = QueryBudgetExceededError(str(exc))
+                    if is_handover:
+                        raise self._wrap_handover_budget_error(err, mc_cap) from exc
+                    raise err from exc
                 raise
             else:
                 recs[s] = res.measurements
@@ -1837,6 +1838,32 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             self._finished_running_circuit = True
             self._batches_completed += 1
 
+    def _term_mc_cap(self) -> tuple[int | None, bool]:
+        is_handover = (
+            (self._branch_switched_to_terms or self._branch_fallback_batch_active)
+            and not self._branch_raise_on_limit
+        )
+        if is_handover:
+            return int(_DEFAULT_HANDOVER_TERM_MAX_COMPONENTS), True
+        return (self.max_components if self.on_budget_exceeded == "raise" else None), False
+
+    def _handover_limit_description(self) -> str:
+        if isinstance(self._probe_result, dict) and self._probe_result.get("tripped"):
+            if self._probe_result.get("limit") == "work":
+                return f"branch probe work_limit={self._probe_result['limit_value']}"
+            return f"branch max_components={self._probe_result['limit_value']}"
+        return f"branch max_components={self._effective_branch_max_components()}"
+
+    def _wrap_handover_budget_error(
+        self, exc: QueryBudgetExceededError, term_cap: int
+    ) -> QueryBudgetExceededError:
+        return QueryBudgetExceededError(
+            f"Term engine after stabilizer-branch hand-over (triggered by "
+            f"{self._handover_limit_description()}) exceeded handover term budget "
+            f"of {term_cap} terms per shot ({exc}). "
+            f'Pass a larger max_components to keep the branch engine, or _engine="terms" directly.'
+        )
+
     def _flush_magic(self) -> None:
         if self._branch_batch is not None:
             return
@@ -1844,27 +1871,42 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             return
         recs = compile_open_block(self._pending_magic, n_qubits=self._eff_nq)
         self._pending_magic.clear()
-        mc_cap = (
-            self.max_components
-            if self.on_budget_exceeded == "raise"
-            and not (self._branch_requested and not self._branch_raise_on_limit)
-            else None
-        )
+        mc_cap, is_handover = self._term_mc_cap()
         for rec in recs:
             assert isinstance(rec, CompiledOpenBlockRecord)
-            if self._apply_block_in_engine(rec.block, mc_cap):
-                continue
+            try:
+                if self._apply_block_in_engine(rec.block, mc_cap):
+                    continue
+            except QueryBudgetExceededError as exc:
+                if is_handover:
+                    assert mc_cap is not None
+                    raise self._wrap_handover_budget_error(exc, mc_cap) from exc
+                raise
             for members in _group_shots_by_state(self._live_exps):
-                out = apply_compiled_block(
-                    self._live_exps[members[0]], rec.block, check_unitary=True, atol=self.atol
-                )
+                try:
+                    out = apply_compiled_block(
+                        self._live_exps[members[0]],
+                        rec.block,
+                        check_unitary=True,
+                        atol=self.atol,
+                        max_components=mc_cap,
+                    )
+                except _ExpansionBudgetError as exc:
+                    err = QueryBudgetExceededError(str(exc))
+                    if is_handover:
+                        assert mc_cap is not None
+                        raise self._wrap_handover_budget_error(err, mc_cap) from exc
+                    raise err from exc
+                if mc_cap is not None and out.chi > mc_cap:
+                    err = QueryBudgetExceededError(
+                        f"Expansion exceeded max_components={mc_cap} (got chi={out.chi})"
+                    )
+                    if is_handover:
+                        raise self._wrap_handover_budget_error(err, mc_cap)
+                    raise err
                 for s in members[1:]:
                     self._live_exps[s] = out.copy()  # never share one output object across shots
                 self._live_exps[members[0]] = out
-                if mc_cap is not None and out.chi > mc_cap:
-                    raise QueryBudgetExceededError(
-                        f"Expansion exceeded max_components={mc_cap} (got chi={out.chi})"
-                    )
 
     def _apply_block_in_engine(self, block: Any, mc_cap: int | None) -> bool:
         """One engine command for a block (grouping, fan-out and the `max_components` bound
@@ -1919,6 +1961,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         store = getattr(self, "_live_store", None)
         if store is None:
             store = self._live_store = LiveExpansions(self.batch_size, self._eff_nq, self.atol)
+            store._strict_cap = True
         store.reset()
         return store
 
@@ -1938,6 +1981,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                 store.copy() if in_use
                 else LiveExpansions(store.batch_size, store.n_qubits, store.atol)
             )
+            new_store._strict_cap = store._strict_cap
             new._live_store = new_store
             new._live_exps = new_store if in_use else [exp.copy() for exp in self._live_exps]
         else:
