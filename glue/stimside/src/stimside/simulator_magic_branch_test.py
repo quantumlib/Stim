@@ -1707,7 +1707,7 @@ def test_v7_replay_run_direct_production_sparse_noise_and_xmem_t(monkeypatch: py
         PAULI_CHANNEL_2(0.02,0,0.03,0,0.04,0,0,0,0.01,0,0,0.05,0,0,0.05) 0 2 1 3
         I[CCZ] 0 1 2
         H 0 1 2 3
-        M 0 1 2 3
+        M(0.2) 0 1 2 3
         """
     )
     sim_ref = MagicsideSimulator(circ_mix, batch_size=32, seed=701, _engine="branches", _probe=False)
@@ -1722,17 +1722,34 @@ def test_v7_replay_run_direct_production_sparse_noise_and_xmem_t(monkeypatch: py
     assert tr_mix is not None
     recs_mix = sim_mix.get_final_measurement_records()
     plan_mix = compile_direct(circ_mix)
+    n_readout_flips = 0
     for s in range(32):
         st_s = tr_mix.for_shot(s)
+        if st_s["requested_outcomes"] != st_s["requested_quantum_outcomes"]:
+            n_readout_flips += 1
         res = run_direct(
             plan_mix,
             pauli_noise_trace=st_s["pauli_noise_trace"],
             reset_outcomes=st_s["reset_outcomes"],
             requested_quantum_outcomes=st_s["requested_quantum_outcomes"],
+            requested_outcomes=st_s["requested_outcomes"],
         )
         assert np.array_equal(res.measurements, recs_mix[s])
-        expected_log_mass = sum(math.log(max(p, 1e-300)) for _, _, p in st_s["step_probs"])
-        assert abs(res.log_branch_mass - expected_log_mass) < 1e-10
+        assert len(res.born_masses) == len(st_s["step_probs"])
+        q_log_mass_ref = 0.0
+        for (m_r, z0, z1, z_in), (m_b, q_b, p_b) in zip(res.born_masses, st_s["step_probs"]):
+            assert m_r == m_b
+            p_ref = (z1 if q_b else z0) / z_in
+            assert math.isclose(p_b, p_ref, rel_tol=1e-10, abs_tol=1e-12)
+            q_log_mass_ref += math.log(max(p_ref, 1e-300))
+        q_log_mass_branch = sum(math.log(max(p, 1e-300)) for _, _, p in st_s["step_probs"])
+        assert abs(q_log_mass_ref - q_log_mass_branch) < 1e-10
+        readout_log_mass = sum(
+            math.log(0.2 if st_s["requested_outcomes"][m_idx] != st_s["requested_quantum_outcomes"][m_idx] else 0.8)
+            for m_idx in st_s["requested_quantum_outcomes"]
+        )
+        assert abs(res.log_branch_mass - (q_log_mass_ref + readout_log_mass)) < 1e-10
+    assert n_readout_flips > 0, "Expected at least one readout flip in M(0.2) 0 1 2 3 across 32 shots"
 
     # 2. Exact replay through run_direct on xmem_t(6) (rotated surface code X memory with 6 T gates).
     circ_xmem = _xmem_t(6)
@@ -1750,9 +1767,18 @@ def test_v7_replay_run_direct_production_sparse_noise_and_xmem_t(monkeypatch: py
             pauli_noise_trace=st_s["pauli_noise_trace"],
             reset_outcomes=st_s["reset_outcomes"],
             requested_quantum_outcomes=st_s["requested_quantum_outcomes"],
+            requested_outcomes=st_s["requested_outcomes"],
         )
         assert np.array_equal(res.measurements, recs_x[s])
+        assert len(res.born_masses) == len(st_s["step_probs"])
+        q_log_mass_ref = 0.0
+        for (m_r, z0, z1, z_in), (m_b, q_b, p_b) in zip(res.born_masses, st_s["step_probs"]):
+            assert m_r == m_b
+            p_ref = (z1 if q_b else z0) / z_in
+            assert math.isclose(p_b, p_ref, rel_tol=1e-10, abs_tol=1e-12)
+            q_log_mass_ref += math.log(max(p_ref, 1e-300))
         expected_log_mass = sum(math.log(max(p, 1e-300)) for _, _, p in st_s["step_probs"])
+        assert abs(q_log_mass_ref - expected_log_mass) < 1e-10
         assert abs(res.log_branch_mass - expected_log_mass) < 1e-10
 
 
@@ -1804,21 +1830,108 @@ def test_slow_engine_comparison_65536_shots() -> None:
 
 
 @pytest.mark.slow
-def test_v8_sinter_collect_two_workers_under_branch_env() -> None:
-    """V8: `sinter.collect(num_workers=2)` under `STIMSIDE_MAGICSIDE_ENGINE=branches` matches terms."""
+def test_v8_sinter_collect_two_workers_under_branch_env(tmp_path: Path) -> None:
+    """V8: `sinter.collect(num_workers=2)` under `STIMSIDE_MAGICSIDE_ENGINE=branches` runs branches and matches terms."""
     src_dir = Path(__file__).resolve().parents[1]
+    helper_mod = tmp_path / "v8_audited_sampler.py"
+    helper_mod.write_text(
+        """
+import collections
+import json
+import os
+from pathlib import Path
+import uuid
+import sinter
+from stimside.sampler_magic import CompiledMagicsideSampler, MagicsideSampler
+
+
+class _AuditedCompiledMagicsideSampler(CompiledMagicsideSampler):
+    def __init__(self, *, audit_dir: str, **kwargs):
+        super().__init__(**kwargs)
+        self._audit_dir = Path(audit_dir)
+        self._audit_id = uuid.uuid4().hex
+        self._total_shots = 0
+
+    def sample(self, suggested_shots: int) -> sinter.AnonTaskStats:
+        stats = super().sample(suggested_shots)
+        sim = self.simulator
+        branch_req = bool(getattr(sim, "_branch_requested", False))
+        if branch_req:
+            cnt = sim._branch_counters()
+            engine_used = str(cnt["engine_used"])
+            switched = int(cnt["switched_batches"])
+            store_nodes = int(cnt["store_nodes"])
+        else:
+            engine_used = "terms"
+            switched = 0
+            store_nodes = 0
+        self._total_shots += int(stats.shots)
+        cc = collections.Counter(stats.custom_counts)
+        if engine_used == "branches":
+            cc["branch_shots"] += int(stats.shots)
+        else:
+            cc["term_shots"] += int(stats.shots)
+        self._audit_dir.mkdir(parents=True, exist_ok=True)
+        out_path = self._audit_dir / f"worker_{os.getpid()}_{self._audit_id}.json"
+        tmp_path_file = self._audit_dir / f".worker_{os.getpid()}_{self._audit_id}.tmp"
+        tmp_path_file.write_text(
+            json.dumps(
+                {
+                    "pid": os.getpid(),
+                    "_branch_requested": branch_req,
+                    "engine_used": engine_used,
+                    "switched_batches": switched,
+                    "store_nodes": store_nodes,
+                    "shots": self._total_shots,
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.replace(tmp_path_file, out_path)
+        return sinter.AnonTaskStats(
+            shots=stats.shots,
+            errors=stats.errors,
+            discards=stats.discards,
+            seconds=stats.seconds,
+            custom_counts=cc,
+        )
+
+
+class _AuditedMagicsideSampler(MagicsideSampler):
+    def __init__(self, *, audit_dir: str, **kwargs):
+        super().__init__(**kwargs)
+        self.audit_dir = str(audit_dir)
+
+    def _make_compiled(self, task, compiled_handler, compiled_decoder, seed):
+        return _AuditedCompiledMagicsideSampler(
+            audit_dir=self.audit_dir,
+            circuit=task.circuit,
+            compiled_op_handler=compiled_handler,
+            compiled_dem_decoder=compiled_decoder,
+            needs_records=self.dem_decoder.needs_records,
+            needs_leakage_events=self.dem_decoder.needs_leakage_events,
+            seed=seed,
+            postselection_mask=task.postselection_mask,
+            postselected_observables_mask=task.postselected_observables_mask,
+            _early_stop=self._early_stop,
+            **self._sim_kwargs,
+        )
+""",
+        encoding="utf-8",
+    )
+
     script = """
-import json, sinter, stim
-from stimside import MagicsideSampler
+import json, os, sinter, stim
+from v8_audited_sampler import _AuditedMagicsideSampler
 
 circ = stim.Circuit.generated(
     "surface_code:rotated_memory_x",
     distance=3,
     rounds=3,
-    after_clifford_depolarization=0.003,
-    before_round_data_depolarization=0.003,
-    before_measure_flip_probability=0.003,
-    after_reset_flip_probability=0.003,
+    after_clifford_depolarization=0.01,
+    before_round_data_depolarization=0.01,
+    before_measure_flip_probability=0.01,
+    after_reset_flip_probability=0.01,
 )
 # Insert 4 T gates (2 T + 2 T_DAG cancelling pair structure with noise between)
 lines = str(circ).splitlines()
@@ -1828,7 +1941,7 @@ for line in lines:
     out_lines.append(line)
     if not inserted and line.startswith("RX "):
         out_lines.append("I[T] 1 3")
-        out_lines.append("DEPOLARIZE1(0.003) 1 3")
+        out_lines.append("DEPOLARIZE1(0.01) 1 3")
         out_lines.append("I[T_DAG] 1 3")
         inserted = True
 c_magic = stim.Circuit("\\n".join(out_lines))
@@ -1838,21 +1951,35 @@ stats = sinter.collect(
     num_workers=2,
     tasks=[task],
     decoders=["magicside"],
-    custom_decoders={"magicside": MagicsideSampler(batch_size=256, seed=12345)},
+    custom_decoders={
+        "magicside": _AuditedMagicsideSampler(
+            audit_dir=os.environ["V8_AUDIT_DIR"], batch_size=256, seed=12345
+        )
+    },
     max_shots=4096,
     max_errors=4096,
 )
 s = stats[0]
-print(json.dumps({"shots": s.shots, "errors": s.errors, "discards": s.discards}))
+print(json.dumps({
+    "shots": s.shots,
+    "errors": s.errors,
+    "discards": s.discards,
+    "custom_counts": dict(s.custom_counts),
+}))
 """
-    results: dict[str, dict[str, int]] = {}
+    results: dict[str, dict[str, Any]] = {}
+    audit_dirs: dict[str, Path] = {}
     for eng in ("terms", "branches"):
+        audit_dir = tmp_path / f"audit_{eng}"
+        audit_dir.mkdir(parents=True, exist_ok=True)
+        audit_dirs[eng] = audit_dir
         env = {
             **os.environ,
-            "PYTHONPATH": str(src_dir),
+            "PYTHONPATH": f"{tmp_path}{os.pathsep}{src_dir}",
             "PYTHONDONTWRITEBYTECODE": "1",
             "OMP_NUM_THREADS": "1",
             "STIMSIDE_MAGICSIDE_ENGINE": eng,
+            "V8_AUDIT_DIR": str(audit_dir),
         }
         proc = subprocess.run(
             [sys.executable, "-B", "-c", script],
@@ -1867,11 +1994,39 @@ print(json.dumps({"shots": s.shots, "errors": s.errors, "discards": s.discards})
 
     rt, rb = results["terms"], results["branches"]
     assert rt["shots"] >= 4096 and rb["shots"] >= 4096
+    assert rt["errors"] > 0 and rb["errors"] > 0, f"Expected non-zero logical errors: terms={rt} branches={rb}"
+    assert rb["custom_counts"].get("branch_shots", 0) == rb["shots"], f"branches custom_counts={rb['custom_counts']}"
+    assert rb["custom_counts"].get("term_shots", 0) == 0, f"branches leaked term shots: {rb['custom_counts']}"
+    assert rt["custom_counts"].get("term_shots", 0) == rt["shots"], f"terms custom_counts={rt['custom_counts']}"
+    assert rt["custom_counts"].get("branch_shots", 0) == 0, f"terms leaked branch shots: {rt['custom_counts']}"
+
+    branch_worker_files = [
+        json.loads(p.read_text(encoding="utf-8"))
+        for p in sorted(audit_dirs["branches"].glob("worker_*.json"))
+    ]
+    assert len(branch_worker_files) >= 1
+    assert sum(int(w["shots"]) for w in branch_worker_files) == rb["shots"]
+    for w in branch_worker_files:
+        assert w["_branch_requested"] is True, f"branch worker audit: {w}"
+        assert w["engine_used"] == "branches", f"branch worker audit: {w}"
+        assert w["switched_batches"] == 0, f"branch worker audit: {w}"
+        assert w["store_nodes"] > 1, f"branch worker audit: {w}"
+
+    term_worker_files = [
+        json.loads(p.read_text(encoding="utf-8"))
+        for p in sorted(audit_dirs["terms"].glob("worker_*.json"))
+    ]
+    assert len(term_worker_files) >= 1
+    assert sum(int(w["shots"]) for w in term_worker_files) == rt["shots"]
+    for w in term_worker_files:
+        assert w["_branch_requested"] is False, f"term worker audit: {w}"
+        assert w["engine_used"] == "terms", f"term worker audit: {w}"
+
     p = (rt["errors"] + rb["errors"]) / (rt["shots"] + rb["shots"])
-    if p > 0.0 and p < 1.0:
-        se = math.sqrt(p * (1.0 - p) * (1.0 / rt["shots"] + 1.0 / rb["shots"]))
-        z = (rb["errors"] / rb["shots"] - rt["errors"] / rt["shots"]) / se
-        assert abs(z) < 3.5, f"sinter 2-worker mismatch: terms={rt} branches={rb} z={z:.3f}"
+    assert 0.0 < p < 1.0, f"Expected non-degenerate error rate, got p={p} (terms={rt}, branches={rb})"
+    se = math.sqrt(p * (1.0 - p) * (1.0 / rt["shots"] + 1.0 / rb["shots"]))
+    z = (rb["errors"] / rb["shots"] - rt["errors"] / rt["shots"]) / se
+    assert abs(z) < 3.5, f"sinter 2-worker mismatch: terms={rt} branches={rb} z={z:.3f}"
 
 
 def test_v10_ip3_guard_rails(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2012,8 +2167,8 @@ def _lockstep_records(
     fault_channels: Any = None,
     lockstep: bool = False,
 ) -> np.ndarray:
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
         h = (
             LeakageUint8Magic(fast_leakage=fast_leakage).compile_op_handler(
                 circuit=circ, batch_size=batch_size
@@ -2039,6 +2194,29 @@ def _lockstep_records(
                 sim.clear()
             sim.run()
             outs.append(sim.get_final_measurement_records().copy())
+    eng_warns = [w for w in caught if issubclass(w.category, sm.MagicsideEngineWarning)]
+    assert not eng_warns, f"Unexpected MagicsideEngineWarning(s): {[str(w.message) for w in eng_warns]}"
+    if not loss:
+        assert not caught, (
+            f"Unexpected warning(s) with loss=False: {[(w.category.__name__, str(w.message)) for w in caught]}"
+        )
+    else:
+        for w in caught:
+            msg = str(w.message)
+            is_leaked_t = w.category is UserWarning and (
+                msg.startswith("Magic gate I[T] applied to leaked group ")
+                or msg.startswith("Magic gate I[T_DAG] applied to leaked group ")
+            )
+            is_fast_leak_disable = w.category is UserWarning and msg.startswith(
+                "fast_leakage: single-qubit acceleration disabled because "
+            )
+            assert is_leaked_t or is_fast_leak_disable, (
+                f"Unexpected warning with loss=True: {w.category.__name__}: {msg}"
+            )
+    if engine == "branches":
+        cnt = sim._branch_counters()
+        assert cnt["switched_batches"] == 0, f"Branch engine switched batches in lockstep test: {cnt}"
+        assert cnt["engine_used"] == "branches", f"Expected engine_used='branches', got {cnt}"
     return np.concatenate(outs, axis=0)
 
 
@@ -4326,8 +4504,120 @@ def test_r5_d6_store_history_determinism(monkeypatch: pytest.MonkeyPatch) -> Non
         assert np.array_equal(outs[3_000_000], outs[50]), f"{label}: warm vs tiny-cap mismatch"
 
 
+def test_r6_skipped_gate_inverse_sign_direct() -> None:
+    """R6(d): skipping non-self-inverse Cliffords (S, SPP, ISWAP) uses exact inverse quarter-turn signs."""
+    from stimside.op_handlers.abstract_op_handler import CompiledOpHandler
 
+    class _SkipNamedGateOnShot0(CompiledOpHandler[Any]):
+        def __init__(self, target_op_name: str, batch_size: int) -> None:
+            self._target_op_name = target_op_name
+            self._mask = np.ones((1, batch_size), dtype=np.bool_)
+            self._mask[0, 0] = False
 
+        def handle_op(self, op: stim.CircuitInstruction, sss: Any) -> None:
+            if op.name == self._target_op_name:
+                sss.do_conditional_clifford(op, condition_met_mask=self._mask)
+            else:
+                sss._do_bare_instruction(op)
 
+        def clear(self) -> None:
+            return
 
+    def _run_pair(circ: stim.Circuit, skip_op: str, *, seed: int = 601) -> tuple[MagicsideSimulator, MagicsideSimulator]:
+        sim_b = MagicsideSimulator(
+            circ,
+            compiled_op_handler=_SkipNamedGateOnShot0(skip_op, 2),
+            batch_size=2,
+            seed=seed,
+            _engine="branches",
+            _probe=False,
+        )
+        sim_t = MagicsideSimulator(
+            circ,
+            compiled_op_handler=_SkipNamedGateOnShot0(skip_op, 2),
+            batch_size=2,
+            seed=seed,
+            _engine="terms",
+            _lockstep=True,
+        )
+        sim_b.run()
+        sim_t.run()
+        cnt = sim_b._branch_counters()
+        assert cnt["engine_used"] == "branches" and cnt["switched_batches"] == 0
+        return sim_b, sim_t
+
+    ket0 = np.array([1.0, 0.0], dtype=np.complex128)
+    ket00 = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.complex128)
+    ket01_le = np.array([0.0, 0.0, 1.0, 0.0], dtype=np.complex128)  # q0=0, q1=1 in little-endian
+
+    # 1. Direct S 0 skip on R 0; H 0; S 0; H 0; M 0 (and pre-measurement statevector).
+    # Skipping S leaves |+> -> H -> |0> (M 0 == 0 deterministically); flip=0 mutant yields S^2 |+> = |-> -> M 0 == 1.
+    c_s_meas = stim.Circuit("R 0\nH 0\nS 0\nH 0\nM 0\n")
+    sim_b, sim_t = _run_pair(c_s_meas, "S")
+    recs_b, recs_t = sim_b.get_final_measurement_records(), sim_t.get_final_measurement_records()
+    assert bool(recs_b[0, 0]) is False, f"Expected deterministic M 0 == 0 on skipped S shot, got {recs_b[0, 0]}"
+    assert np.array_equal(recs_b, recs_t)
+    assert _phase_aligned_diff(sim_b.state_vector(0, endian="little", normalize=True), ket0) < 1e-12
+    for s in (0, 1):
+        assert _phase_aligned_diff(
+            sim_b.state_vector(s, endian="little", normalize=True),
+            sim_t.state_vector(s, endian="little", normalize=True),
+        ) < 1e-12
+
+    c_s_sv = stim.Circuit("R 0\nH 0\nS 0\nH 0\n")
+    sim_b_sv, sim_t_sv = _run_pair(c_s_sv, "S")
+    assert _phase_aligned_diff(sim_b_sv.state_vector(0, endian="little", normalize=True), ket0) < 1e-12
+    for s in (0, 1):
+        assert _phase_aligned_diff(
+            sim_b_sv.state_vector(s, endian="little", normalize=True),
+            sim_t_sv.state_vector(s, endian="little", normalize=True),
+        ) < 1e-12
+
+    # 2. Non-self-inverse SPP (1-qubit SPP Z0 and 2-qubit SPP Z0*Z1) skipped on shot 0.
+    c_spp1 = stim.Circuit("R 0\nH 0\nSPP Z0\nH 0\nM 0\n")
+    sim_b_p1, sim_t_p1 = _run_pair(c_spp1, "SPP", seed=602)
+    recs_b_p1, recs_t_p1 = sim_b_p1.get_final_measurement_records(), sim_t_p1.get_final_measurement_records()
+    assert bool(recs_b_p1[0, 0]) is False
+    assert np.array_equal(recs_b_p1, recs_t_p1)
+    assert _phase_aligned_diff(sim_b_p1.state_vector(0, endian="little", normalize=True), ket0) < 1e-12
+    for s in (0, 1):
+        assert _phase_aligned_diff(
+            sim_b_p1.state_vector(s, endian="little", normalize=True),
+            sim_t_p1.state_vector(s, endian="little", normalize=True),
+        ) < 1e-12
+
+    c_spp2 = stim.Circuit("R 0 1\nH 0\nSPP Z0*Z1\nH 0\nM 0 1\n")
+    sim_b_p2, sim_t_p2 = _run_pair(c_spp2, "SPP", seed=603)
+    recs_b_p2, recs_t_p2 = sim_b_p2.get_final_measurement_records(), sim_t_p2.get_final_measurement_records()
+    assert list(recs_b_p2[0]) == [False, False]
+    assert np.array_equal(recs_b_p2, recs_t_p2)
+    assert _phase_aligned_diff(sim_b_p2.state_vector(0, endian="little", normalize=True), ket00) < 1e-12
+    for s in (0, 1):
+        assert _phase_aligned_diff(
+            sim_b_p2.state_vector(s, endian="little", normalize=True),
+            sim_t_p2.state_vector(s, endian="little", normalize=True),
+        ) < 1e-12
+
+    # 3. Non-self-inverse 2-qubit Clifford ISWAP 0 1 skipped on shot 0 (ISWAP^2 != I on |0+>).
+    # Skipping ISWAP leaves |0+> -> H 1 -> |00> (M 0 1 == [0, 0]); ISWAP^2 |0+> = |0-> -> H 1 -> |01>.
+    c_iswap_meas = stim.Circuit("R 0 1\nH 1\nISWAP 0 1\nH 1\nM 0 1\n")
+    sim_b_iw, sim_t_iw = _run_pair(c_iswap_meas, "ISWAP", seed=604)
+    recs_b_iw, recs_t_iw = sim_b_iw.get_final_measurement_records(), sim_t_iw.get_final_measurement_records()
+    assert list(recs_b_iw[0]) == [False, False]
+    assert np.array_equal(recs_b_iw, recs_t_iw)
+    assert _phase_aligned_diff(sim_b_iw.state_vector(0, endian="little", normalize=True), ket00) < 1e-12
+    for s in (0, 1):
+        assert _phase_aligned_diff(
+            sim_b_iw.state_vector(s, endian="little", normalize=True),
+            sim_t_iw.state_vector(s, endian="little", normalize=True),
+        ) < 1e-12
+
+    c_iswap_sv = stim.Circuit("R 0 1\nX 1\nISWAP 0 1\n")
+    sim_b_iw_sv, sim_t_iw_sv = _run_pair(c_iswap_sv, "ISWAP", seed=605)
+    assert _phase_aligned_diff(sim_b_iw_sv.state_vector(0, endian="little", normalize=True), ket01_le) < 1e-12
+    for s in (0, 1):
+        assert _phase_aligned_diff(
+            sim_b_iw_sv.state_vector(s, endian="little", normalize=True),
+            sim_t_iw_sv.state_vector(s, endian="little", normalize=True),
+        ) < 1e-12
 

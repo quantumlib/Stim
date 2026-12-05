@@ -1184,6 +1184,7 @@ def test_t14c_optional_authors_circuit_env_replay() -> None:
             pauli_noise_trace=shot_tr["pauli_noise_trace"],
             reset_outcomes=shot_tr["reset_outcomes"],
             requested_quantum_outcomes=shot_tr["requested_quantum_outcomes"],
+            requested_outcomes=shot_tr["requested_outcomes"],
         )
         assert np.array_equal(res.measurements, recs[s])
 
