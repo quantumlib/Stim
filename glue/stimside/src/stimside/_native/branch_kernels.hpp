@@ -1429,6 +1429,7 @@ struct TransKeyHash {
 struct TransEntry {
     int64_t child = 0;
     uint32_t peak = 1U;
+    uint32_t cap_branches = 1U;
 };
 
 struct MeasKey {
@@ -1454,6 +1455,8 @@ struct MeasEntry {
     int64_t child1 = -1;
     uint32_t peak0 = 1U;
     uint32_t peak1 = 1U;
+    uint32_t cap_peek = 1U;
+    uint32_t cap_meas = 1U;
     uint8_t meas_type = kMeasDefinite;
     std::vector<uint64_t> absorb_x;
     std::vector<uint64_t> absorb_z;
@@ -1479,6 +1482,7 @@ struct PeekKeyHash {
 struct PeekEntry {
     double p0 = 0.0;
     uint32_t peak = 1U;
+    uint32_t cap_branches = 1U;
 };
 
 struct StateStrKey {
@@ -1564,15 +1568,7 @@ struct MbrStore {
     }
 
     inline int32_t check_meas_entry_caps(const MeasEntry& me) noexcept {
-        if (me.child0 >= 0) {
-            const int32_t rc = check_peak_cap(me.peak0);
-            if (rc != kOk) return rc;
-        }
-        if (me.child1 >= 0) {
-            const int32_t rc = check_peak_cap(me.peak1);
-            if (rc != kOk) return rc;
-        }
-        return kOk;
+        return check_peak_cap(me.cap_meas);
     }
 
     static inline int16_t clamp_peak_i16(uint32_t pk) noexcept {
@@ -2454,11 +2450,16 @@ inline int32_t resolve_branches(
     const std::vector<MbrBranch>& in_branches,
     const std::vector<MbrPending>& in_pend,
     std::vector<MbrBranch>& out_merged,
-    uint32_t& out_peak
+    uint32_t& out_peak,
+    uint32_t* out_cap = nullptr
 ) {
     if (in_pend.empty()) {
         std::vector<MbrBranch>(in_branches).swap(out_merged);
-        out_peak = static_cast<uint32_t>(in_branches.size());
+        const uint32_t sz = static_cast<uint32_t>(
+            std::min<size_t>(in_branches.size(), std::numeric_limits<uint32_t>::max())
+        );
+        out_peak = sz;
+        if (out_cap != nullptr) *out_cap = sz;
         return kOk;
     }
     store.resolve_calls += 1U;
@@ -2477,11 +2478,15 @@ inline int32_t resolve_branches(
 
     std::vector<MbrBranch> raw_out;
     size_t peak = in_branches.size();
+    size_t max_sub_size = 0U;
     for (const MbrBranch& br : in_branches) {
+        const size_t before = raw_out.size();
         const int32_t rc = resolve_one_cached(
             store, br.state_id, in_pend, pk, leaf_limit, 0U, br.w, raw_out, peak
         );
         if (rc != kOk) return rc;
+        const size_t sub_sz = raw_out.size() - before;
+        if (sub_sz > max_sub_size) max_sub_size = sub_sz;
     }
     if (raw_out.size() > peak) peak = raw_out.size();
     const int32_t mrc = merge_and_sort_branches(store, raw_out, out_merged);
@@ -2492,6 +2497,15 @@ inline int32_t resolve_branches(
         return kErrBudget;
     }
     out_peak = static_cast<uint32_t>(std::min<size_t>(peak, std::numeric_limits<uint32_t>::max()));
+    if (out_cap != nullptr) {
+        const size_t sub_cap = (in_branches.size() <= 1U)
+            ? max_sub_size
+            : ((max_sub_size + 3U) / 4U);
+        const size_t cap_val = std::max(out_merged.size(), sub_cap);
+        *out_cap = static_cast<uint32_t>(
+            std::min<size_t>(cap_val, std::numeric_limits<uint32_t>::max())
+        );
+    }
     return kOk;
 }
 
@@ -2696,7 +2710,7 @@ inline int32_t store_meas_or_peek(
     if (is_peek) {
         auto pit = store.peek.find(PeekKey{node_id, event_id});
         if (pit != store.peek.end()) {
-            const int32_t cap_rc = store.check_peak_cap(pit->second.peak);
+            const int32_t cap_rc = store.check_peak_cap(pit->second.cap_branches);
             if (cap_rc != kOk) return cap_rc;
             store.transitions_hit[kKindPeek] += 1U;
             out_p0 = pit->second.p0;
@@ -2704,7 +2718,7 @@ inline int32_t store_meas_or_peek(
         }
         auto mit = store.meas.find(MeasKey{node_id, event_id});
         if (mit != store.meas.end()) {
-            const int32_t cap_rc = store.check_meas_entry_caps(mit->second);
+            const int32_t cap_rc = store.check_peak_cap(mit->second.cap_peek);
             if (cap_rc != kOk) return cap_rc;
             store.transitions_hit[kKindPeek] += 1U;
             out_p0 = mit->second.p0;
@@ -2728,19 +2742,24 @@ inline int32_t store_meas_or_peek(
     std::vector<MbrPending> working_pend;
     bool did_resolve = false;
     uint32_t res_peak = 0U;
+    uint32_t res_cap = 1U;
     {
         const MbrNode& nd = store.nodes[static_cast<size_t>(node_id)];
+        const uint32_t src_branch_len = nd.branch_len;
         const bool anti_pend = store.node_pend_anticommutes(nd, mx, mz);
         if (anti_pend) {
             std::vector<MbrBranch> nb = store.copy_node_branches(nd);
             std::vector<MbrPending> np = store.copy_node_pend(nd);
-            const int32_t rrc = resolve_branches(store, nb, np, working_branches, res_peak);
+            uint32_t rcap = 1U;
+            const int32_t rrc = resolve_branches(store, nb, np, working_branches, res_peak, &rcap);
             if (rrc != kOk) return rrc;
+            res_cap = std::max(src_branch_len, rcap);
             did_resolve = true;
         } else {
             working_branches = store.copy_node_branches(nd);
             working_pend = store.copy_node_pend(nd);
             res_peak = static_cast<uint32_t>(working_branches.size());
+            res_cap = src_branch_len;
         }
     }
     if (working_branches.empty()) return kErrFloatDrift;
@@ -2758,7 +2777,7 @@ inline int32_t store_meas_or_peek(
     if (all_pos || all_neg) {
         const double p0 = all_pos ? 1.0 : 0.0;
         if (is_peek) {
-            store.peek.emplace(PeekKey{node_id, event_id}, PeekEntry{p0, res_peak});
+            store.peek.emplace(PeekKey{node_id, event_id}, PeekEntry{p0, res_peak, res_cap});
             store.bytes_estimate += 64U;
             store.transitions_new[kKindPeek] += 1U;
             out_p0 = p0;
@@ -2775,6 +2794,8 @@ inline int32_t store_meas_or_peek(
         me.child1 = all_pos ? -1 : target_nid;
         me.peak0 = all_pos ? def_peak : 1U;
         me.peak1 = all_pos ? 1U : def_peak;
+        me.cap_peek = res_cap;
+        me.cap_meas = res_cap;
         me.meas_type = kMeasDefinite;
         auto ins = store.meas.emplace(MeasKey{node_id, event_id}, std::move(me));
         store.meas_definite += 1U;
@@ -2791,7 +2812,7 @@ inline int32_t store_meas_or_peek(
     std::vector<uint64_t> qx, qz;
     if (find_absorb_pauli(store, working_branches, working_pend, mx, mz, qx, qz)) {
         if (is_peek) {
-            store.peek.emplace(PeekKey{node_id, event_id}, PeekEntry{0.5, res_peak});
+            store.peek.emplace(PeekKey{node_id, event_id}, PeekEntry{0.5, res_peak, res_cap});
             store.bytes_estimate += 64U;
             store.transitions_new[kKindPeek] += 1U;
             out_p0 = 0.5;
@@ -2828,6 +2849,8 @@ inline int32_t store_meas_or_peek(
         me.child1 = c0;
         me.peak0 = peak0;
         me.peak1 = peak0;
+        me.cap_peek = res_cap;
+        me.cap_meas = std::max(res_cap, static_cast<uint32_t>(b0.size()));
         me.meas_type = kMeasAbsorbed;
         me.absorb_x = std::move(qx);
         me.absorb_z = std::move(qz);
@@ -2893,7 +2916,7 @@ inline int32_t store_meas_or_peek(
         : (!has1 ? 1.0 : std::min(p0_norm, 1.0 - kImpossibleProb));
 
     if (is_peek) {
-        store.peek.emplace(PeekKey{node_id, event_id}, PeekEntry{p0_out, res_peak});
+        store.peek.emplace(PeekKey{node_id, event_id}, PeekEntry{p0_out, res_peak, res_cap});
         store.bytes_estimate += 64U;
         store.transitions_new[kKindPeek] += 1U;
         out_p0 = p0_out;
@@ -2921,6 +2944,9 @@ inline int32_t store_meas_or_peek(
 
     const uint32_t peak0 = std::max(res_peak, static_cast<uint32_t>(b0.size()));
     const uint32_t peak1 = std::max(res_peak, static_cast<uint32_t>(b1.size()));
+    const uint32_t ch_cap = static_cast<uint32_t>(
+        std::max<size_t>(has0 ? b0.size() : 0U, has1 ? b1.size() : 0U)
+    );
     NodeRollbackGuard guard(store);
     const int64_t c0 = has0
         ? guard.push_node(b0, working_pend, peak0)
@@ -2935,6 +2961,8 @@ inline int32_t store_meas_or_peek(
     me.child1 = c1;
     me.peak0 = has0 ? peak0 : 1U;
     me.peak1 = has1 ? peak1 : 1U;
+    me.cap_peek = res_cap;
+    me.cap_meas = std::max(res_cap, ch_cap);
     me.meas_type = kMeasForked;
     auto ins = store.meas.emplace(MeasKey{node_id, event_id}, std::move(me));
     store.meas_forked += 1U;
@@ -3098,7 +3126,7 @@ inline int32_t store_step_rotations_inner(
     const TransKey tkey{node_id, event_id, sign_bits, kind};
     auto tit = st.trans.find(tkey);
     if (tit != st.trans.end()) {
-        const int32_t cap_rc = st.check_peak_cap(tit->second.peak);
+        const int32_t cap_rc = st.check_peak_cap(tit->second.cap_branches);
         if (cap_rc != kOk) return cap_rc;
         st.transitions_hit[kind] += 1U;
         out_child = tit->second.child;
@@ -3115,9 +3143,11 @@ inline int32_t store_step_rotations_inner(
     if (nrc != kOk) return nrc;
 
     const MbrNode& src_nd = st.nodes[static_cast<size_t>(node_id)];
+    const uint32_t src_branch_len = src_nd.branch_len;
     std::vector<MbrBranch> branches = st.copy_node_branches(src_nd);
     std::vector<MbrPending> pend = st.copy_node_pend(src_nd);
     uint32_t peak = static_cast<uint32_t>(branches.size());
+    uint32_t cap_b = src_branch_len;
 
     if ((ph & 7U) != 0U) {
         const MbrComplex sc = omega_pow(ph);
@@ -3139,11 +3169,13 @@ inline int32_t store_step_rotations_inner(
     if (need_resolve) {
         std::vector<MbrBranch> resolved;
         uint32_t rpeak = 0U;
-        const int32_t rrc = resolve_branches(st, branches, pend, resolved, rpeak);
+        uint32_t rcap = 1U;
+        const int32_t rrc = resolve_branches(st, branches, pend, resolved, rpeak, &rcap);
         if (rrc != kOk) return rrc;
         branches = std::move(resolved);
         pend.clear();
         if (rpeak > peak) peak = rpeak;
+        if (rcap > cap_b) cap_b = rcap;
     }
 
     accumulate_pending_inplace(pend, incoming, nw);
@@ -3153,7 +3185,7 @@ inline int32_t store_step_rotations_inner(
 
     NodeRollbackGuard guard(st);
     const int64_t cid = guard.push_node(branches, pend, peak);
-    st.trans.emplace(tkey, TransEntry{cid, peak});
+    st.trans.emplace(tkey, TransEntry{cid, peak, cap_b});
     st.bytes_estimate += 64U;
     st.transitions_new[kind] += 1U;
     guard.commit();
@@ -3179,7 +3211,7 @@ inline int32_t store_step_qturns_inner(
     const TransKey tkey{node_id, event_id, sign_bits, kind};
     auto tit = st.trans.find(tkey);
     if (tit != st.trans.end()) {
-        const int32_t cap_rc = st.check_peak_cap(tit->second.peak);
+        const int32_t cap_rc = st.check_peak_cap(tit->second.cap_branches);
         if (cap_rc != kOk) return cap_rc;
         st.transitions_hit[kind] += 1U;
         out_child = tit->second.child;
@@ -3236,10 +3268,11 @@ inline int32_t store_step_qturns_inner(
     if (static_cast<uint32_t>(merged.size()) > peak) {
         peak = static_cast<uint32_t>(merged.size());
     }
+    const uint32_t cap_b = static_cast<uint32_t>(std::max(branches.size(), merged.size()));
 
     NodeRollbackGuard guard(st);
     const int64_t cid = guard.push_node(merged, pend, peak);
-    st.trans.emplace(tkey, TransEntry{cid, peak});
+    st.trans.emplace(tkey, TransEntry{cid, peak, cap_b});
     st.bytes_estimate += 64U;
     st.transitions_new[kind] += 1U;
     guard.commit();
@@ -3580,7 +3613,7 @@ inline int32_t lookup_trans_hit(
         out_hit = false;
         return kOk;
     }
-    const int32_t cap_rc = st.check_peak_cap(tit->second.peak);
+    const int32_t cap_rc = st.check_peak_cap(tit->second.cap_branches);
     if (cap_rc != kOk) return cap_rc;
     st.transitions_hit[tkey.kind] += 1U;
     out.cid = tit->second.child;

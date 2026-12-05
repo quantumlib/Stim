@@ -3367,5 +3367,499 @@ def test_v13_r2_prefix_check_still_catches_tampered_completed_column_before_nois
         sim.get_final_measurement_records()
 
 
+# ---------------------------------------------------------------------------
+# Post-Audit Fix Round Tests (R3 — C++ Cap Check Symmetry M1 & L8)
+# ---------------------------------------------------------------------------
+
+_R3_M1_WITNESSES: tuple[tuple[str, int, str], ...] = (
+    (
+        "m1_witness_2q",
+        2,
+        """
+        H 1
+        CX 0 1
+        I[T] 1
+        E(0.25) Z1
+        ELSE_CORRELATED_ERROR(0.1) X0 Y1
+        H 0
+        SPP_DAG X1
+        H 0
+        Z_ERROR(0.3) 1
+        I[T_DAG] 0
+        DEPOLARIZE1(0.05) 1
+        SPP Z0
+        CZ 1 0
+        SPP X0
+        MPAD 0
+        X_ERROR(0.05) 0
+        S_DAG 1
+        I[T] 0
+        Y 1
+        MPP Z0*Z1
+        CY rec[-1] 0
+        MX 0
+        MR 0
+        MPAD 1
+        S 0
+        SPP_DAG Z0*Y1
+        SPP X0
+        I[T] 0
+        M 0
+        M 1
+        """,
+    ),
+    (
+        "m1_witness_3q",
+        2,
+        """
+        H 0
+        H 2
+        MY 0
+        MR 1
+        SQRT_X 0
+        I[T_DAG] 2
+        I[CCZ] 1 0 2
+        CZ 1 2
+        MPP X0*Y1
+        H 2
+        CX 2 0
+        CX 1 0
+        DEPOLARIZE1(0.3) 1
+        X_ERROR(0.05) 1
+        CX 1 0
+        MX 0
+        HERALDED_ERASE(0.2) 2
+        CX 2 1
+        MPP Y1*Z2
+        Y_ERROR(0.05) 2
+        HERALDED_ERASE(0.5) 2
+        CY rec[-1] 0
+        I[T] 2
+        I[T] 2
+        CZ 2 0
+        E(0.1) Z1 Y2
+        ELSE_CORRELATED_ERROR(0.1) X0 Z1
+        ELSE_CORRELATED_ERROR(0.1) X0 Z2
+        DEPOLARIZE1(0.15) 2
+        I[T] 1
+        I[T] 2
+        CX 2 0
+        I[CCZ] 1 0 2
+        I[T_DAG] 1
+        Y 0
+        MY 2
+        Y 0
+        M 0
+        M 1
+        """,
+    ),
+    (
+        "m1_witness_4q",
+        2,
+        """
+        H 0
+        H 1
+        H 2
+        H 3
+        MPP Y0*X1
+        Z_ERROR(0.3) 2
+        MX(0.1) 3
+        MX 1
+        CX 2 3
+        CX 2 1
+        I[T] 3
+        CZ rec[-1] 0
+        X_ERROR(0.15) 1
+        MY 2
+        MR 0
+        CX 3 2
+        Z 1
+        MY 3
+        MPP Y0*X2
+        MPP Y2*X3
+        R 2
+        CZ 3 0
+        I[T_DAG] 0
+        E(0.1) Y0
+        ELSE_CORRELATED_ERROR(0.5) Z0 X3
+        ELSE_CORRELATED_ERROR(0.5) Y0
+        Z 0
+        DEPOLARIZE2(0.1) 0 2
+        R 2
+        I[T_DAG] 3
+        S_DAG 3
+        R 0
+        R 2
+        Y_ERROR(0.3) 2
+        CX 2 1
+        I[T] 2
+        CZ rec[-1] 2
+        I[CCZ] 2 3 1
+        I[T] 1
+        DEPOLARIZE1(0.15) 1
+        R 1
+        SPP X0*Y1*Z3
+        R 2
+        M 0
+        M 1
+        """,
+    ),
+)
+
+
+def _gen_r3_random_circuit(rng: np.random.Generator, nmax: int = 5) -> stim.Circuit:
+    """Standalone random Clifford+T+CCZ+noise+measurement generator (2..nmax qubits)."""
+    n = int(rng.integers(2, nmax + 1))
+    lines: list[str] = []
+    nrec, nops = 0, int(rng.integers(12, 40))
+    maxrec = 8
+    for q in range(n):
+        if rng.random() < 0.7:
+            lines.append(f"H {q}")
+
+    def rand_pauli(k: int | None = None) -> dict[int, str]:
+        kk = k or int(rng.integers(1, min(n, 3) + 1))
+        qs = rng.choice(n, size=kk, replace=False)
+        return {int(q): "XYZ"[int(rng.integers(3))] for q in qs}
+
+    def pstr(d: dict[int, str]) -> str:
+        return "*".join(f"{l}{q}" for q, l in sorted(d.items()))
+
+    for _ in range(nops):
+        r = rng.random()
+        q = int(rng.integers(n))
+        if r < 0.16:
+            g = ["H", "S", "S_DAG", "X", "Y", "Z", "SQRT_X"][int(rng.integers(7))]
+            lines.append(f"{g} {q}")
+        elif r < 0.30:
+            a, b = (int(x) for x in rng.choice(n, size=2, replace=False))
+            lines.append(f"{'CX' if rng.random() < 0.5 else 'CZ'} {a} {b}")
+        elif r < 0.46:
+            g = "T" if rng.random() < 0.5 else "T_DAG"
+            lines.append(f"I[{g}] {q}")
+        elif r < 0.52 and n >= 3:
+            a, b, c = (int(x) for x in rng.choice(n, size=3, replace=False))
+            lines.append(f"I[CCZ] {a} {b} {c}")
+        elif r < 0.55:
+            d = rand_pauli()
+            dag = rng.random() < 0.5
+            lines.append(f"{'SPP_DAG' if dag else 'SPP'} {pstr(d)}")
+        elif r < 0.63:
+            p = float(rng.choice([0.05, 0.15, 0.3]))
+            k = ["X_ERROR", "Y_ERROR", "Z_ERROR", "DEPOLARIZE1"][int(rng.integers(4))]
+            lines.append(f"{k}({p}) {q}")
+        elif r < 0.67:
+            p = float(rng.choice([0.1, 0.3]))
+            a, b = (int(x) for x in rng.choice(n, size=2, replace=False))
+            lines.append(f"DEPOLARIZE2({p}) {a} {b}")
+        elif r < 0.71:
+            first = True
+            for _ in range(int(rng.integers(1, 4))):
+                p = float(rng.choice([0.1, 0.25, 0.5]))
+                d = rand_pauli()
+                op_name = "E" if first else "ELSE_CORRELATED_ERROR"
+                terms = " ".join(f"{l}{qq}" for qq, l in sorted(d.items()))
+                lines.append(f"{op_name}({p}) {terms}")
+                first = False
+        elif r < 0.73 and nrec < maxrec:
+            p = float(rng.choice([0.2, 0.5]))
+            lines.append(f"HERALDED_ERASE({p}) {q}")
+            nrec += 1
+        elif r < 0.75 and nrec < maxrec:
+            b = int(rng.integers(2))
+            lines.append(f"MPAD {b}")
+            nrec += 1
+        elif r < 0.85 and nrec < maxrec:
+            basis = "ZXY"[int(rng.integers(3))]
+            pf = float(rng.choice([0.0, 0.0, 0.1]))
+            name = {"Z": "M", "X": "MX", "Y": "MY"}[basis]
+            lines.append(f"{name}({pf}) {q}" if pf else f"{name} {q}")
+            nrec += 1
+        elif r < 0.89 and nrec < maxrec:
+            d = rand_pauli(2 if n >= 2 else 1)
+            lines.append(f"MPP {pstr(d)}")
+            nrec += 1
+        elif r < 0.93 and nrec < maxrec:
+            pf = float(rng.choice([0.0, 0.1]))
+            lines.append(f"MR({pf}) {q}" if pf else f"MR {q}")
+            nrec += 1
+        elif r < 0.96:
+            lines.append(f"R {q}")
+        elif nrec > 0:
+            l = "XYZ"[int(rng.integers(3))]
+            lines.append(f"C{l} rec[-1] {q}")
+    for q in range(n):
+        if nrec < maxrec + 2:
+            lines.append(f"M {q}")
+            nrec += 1
+    return stim.Circuit("\n".join(lines))
+
+
+def _run_warm_or_cold(
+    circ: stim.Circuit,
+    cap: int,
+    *,
+    cold: bool,
+    raise_mode: bool = False,
+    seed: int = 7,
+    batch_size: int = 64,
+    n_batches: int = 4,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[np.ndarray | None, int | None, bool]:
+    monkeypatch.setattr(sm, "_BRANCH_STORE_MAX_NODES", 0 if cold else 3_000_000)
+    kw: dict[str, Any] = {"on_budget_exceeded": "raise"} if raise_mode else {}
+    sim = MagicsideSimulator(
+        circ,
+        batch_size=batch_size,
+        seed=seed,
+        _engine="branches",
+        _probe=False,
+        max_components=cap,
+        **kw,
+    )
+    recs = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", sm.MagicsideEngineWarning)
+        try:
+            for b in range(n_batches):
+                if b:
+                    sim.clear()
+                sim.run()
+                recs.append(sim.get_final_measurement_records().copy())
+            return np.concatenate(recs, axis=0), int(sim._branch_counters()["switched_batches"]), False
+        except QueryBudgetExceededError:
+            return None, None, True
+
+
+def test_r3_warm_cold_cap_symmetry_witness(monkeypatch: pytest.MonkeyPatch) -> None:
+    """R3 (C++ M1): deterministic witnesses where transient peak > cap >= merged agree warm vs cold."""
+    for name, cap, text in _R3_M1_WITNESSES:
+        circ = stim.Circuit(text)
+        rec_w, sw_w, err_w = _run_warm_or_cold(circ, cap, cold=False, monkeypatch=monkeypatch)
+        rec_c, sw_c, err_c = _run_warm_or_cold(circ, cap, cold=True, monkeypatch=monkeypatch)
+        assert not err_w and not err_c, name
+        assert rec_w is not None and rec_c is not None
+        assert np.array_equal(rec_w, rec_c), f"{name}: warm vs cold records differed"
+        assert sw_w == sw_c, f"{name}: switched_warm={sw_w} != switched_cold={sw_c}"
+
+        _, _, raise_w = _run_warm_or_cold(
+            circ, cap, cold=False, raise_mode=True, monkeypatch=monkeypatch
+        )
+        _, _, raise_c = _run_warm_or_cold(
+            circ, cap, cold=True, raise_mode=True, monkeypatch=monkeypatch
+        )
+        assert raise_w == raise_c, f"{name}: raise_warm={raise_w} != raise_cold={raise_c}"
+
+
+def test_r3_warm_peek_hitting_meas_entry_matches_cold_l8() -> None:
+    """R3 (C++ L8 & M1): direct 1-qubit BranchStore warm hits on meas/peek/rotations match cold misses."""
+    def _t_args(x_val: int, z_val: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        x = np.array([[x_val]], dtype=np.uint64)
+        z = np.array([[z_val]], dtype=np.uint64)
+        k = np.array([1 if (x_val & z_val) else 0], dtype=np.uint8)
+        e = np.array([1], dtype=np.uint8)
+        fm = np.array([1], dtype=np.uint32)
+        return x, z, k, e, fm
+
+    fx = np.zeros((1, 1), dtype=np.uint64)
+    fz = np.zeros((1, 1), dtype=np.uint64)
+    mx = np.zeros(1, dtype=np.uint64)
+    mz = np.array([1], dtype=np.uint64)
+
+    with bk.BranchStore(1, max_components=2) as st:
+        nd = np.zeros(1, dtype=np.int64)
+        pk = np.ones(1, dtype=np.int16)
+        # T(X_0) -> pending X_0; T(Y_0) -> resolves to 2 branches + pending Y_0.
+        x, z, k, e, fm = _t_args(1, 0)
+        st.batch_step_rotations(1, bk.MBR_KIND_T, x, z, x, z, k, e, fm, fx, fz, nd, pk)
+        x, z, k, e, fm = _t_args(1, 1)
+        st.batch_step_rotations(2, bk.MBR_KIND_T, x, z, x, z, k, e, fm, fx, fz, nd, pk)
+        n2 = int(nd[0])
+        assert st.node_info(n2)[:2] == (2, 1)
+
+        # Resolving Z_0 on n2 produces raw_out=4 leaves that merge down to 2 branches (res_peak=4, res_cap=2).
+        nd_m = np.array([n2], dtype=np.int64)
+        pk_m = np.ones(1, dtype=np.int16)
+        st.batch_step_meas(
+            3, bk.MBR_KIND_MEAS, mx, mz, 0, np.array([0.2]), fx.copy(), fz.copy(),
+            nd_m, pk_m, update_log_mass=False,
+        )
+        child_m = int(nd_m[0])
+        assert int(pk_m[0]) == 4
+
+        # 1. L8: warm peek hitting store.meas (eid=3) must succeed at cap=2 (matching cold peek).
+        p1_from_meas = np.zeros(1, dtype=np.float64)
+        st.batch_step_peek(3, mx, mz, 0, fx, fz, np.array([n2], dtype=np.int64), p1_from_meas)
+        assert float(p1_from_meas[0]) == pytest.approx(0.25, abs=1e-12)
+
+        # 2. M1: warm meas hitting store.meas (eid=3) must succeed at cap=2 and preserve peak=4.
+        nd_m2 = np.array([n2], dtype=np.int64)
+        pk_m2 = np.ones(1, dtype=np.int16)
+        st.batch_step_meas(
+            3, bk.MBR_KIND_MEAS, mx, mz, 0, np.array([0.2]), fx.copy(), fz.copy(),
+            nd_m2, pk_m2, update_log_mass=False,
+        )
+        assert int(nd_m2[0]) == child_m and int(pk_m2[0]) == 4
+
+        # 3. M1: cold peek populating store.peek (eid=4), then warm peek hitting store.peek must succeed.
+        p1_cold = np.zeros(1, dtype=np.float64)
+        p1_warm = np.zeros(1, dtype=np.float64)
+        st.batch_step_peek(4, mx, mz, 0, fx, fz, np.array([n2], dtype=np.int64), p1_cold)
+        st.batch_step_peek(4, mx, mz, 0, fx, fz, np.array([n2], dtype=np.int64), p1_warm)
+        assert float(p1_cold[0]) == pytest.approx(0.25, abs=1e-12)
+        assert float(p1_warm[0]) == pytest.approx(0.25, abs=1e-12)
+
+        # 4. M1: cold rotation T(Z_0) (eid=5) then warm hit on store.trans must succeed and preserve peak=4.
+        xz, zz, kz, ez, fmz = _t_args(0, 1)
+        nd_r1 = np.array([n2], dtype=np.int64)
+        pk_r1 = np.ones(1, dtype=np.int16)
+        st.batch_step_rotations(5, bk.MBR_KIND_T, xz, zz, xz, zz, kz, ez, fmz, fx, fz, nd_r1, pk_r1)
+        assert int(pk_r1[0]) == 4
+        nd_r2 = np.array([n2], dtype=np.int64)
+        pk_r2 = np.ones(1, dtype=np.int16)
+        st.batch_step_rotations(5, bk.MBR_KIND_T, xz, zz, xz, zz, kz, ez, fmz, fx, fz, nd_r2, pk_r2)
+        assert int(nd_r2[0]) == int(nd_r1[0]) and int(pk_r2[0]) == 4
+
+        # 5. Lowering cap to 1 (< res_cap=2): all 4 warm hits must now raise BranchBudgetError.
+        st.set_max_components(1)
+        with pytest.raises(bk.BranchBudgetError):
+            st.batch_step_peek(3, mx, mz, 0, fx, fz, np.array([n2], dtype=np.int64), p1_warm)
+        with pytest.raises(bk.BranchBudgetError):
+            st.batch_step_meas(
+                3, bk.MBR_KIND_MEAS, mx, mz, 0, np.array([0.2]), fx.copy(), fz.copy(),
+                np.array([n2], dtype=np.int64), np.ones(1, dtype=np.int16), update_log_mass=False,
+            )
+        with pytest.raises(bk.BranchBudgetError):
+            st.batch_step_peek(4, mx, mz, 0, fx, fz, np.array([n2], dtype=np.int64), p1_warm)
+        with pytest.raises(bk.BranchBudgetError):
+            st.batch_step_rotations(
+                5, bk.MBR_KIND_T, xz, zz, xz, zz, kz, ez, fmz, fx, fz,
+                np.array([n2], dtype=np.int64), np.ones(1, dtype=np.int16),
+            )
+
+
+def test_r3_lowered_cap_leaf_limit_matches_cold() -> None:
+    """R3: lowered-cap warm hits match cold misses on BOTH sub_cap (leaf_limit) and merged count."""
+    # Prepares |111> as a 3-branch superposition on q0..q2 (via C-CCZ on q4,0,1,2 with ancilla q5, M4=1)
+    # followed by 4 disjoint CCZs: on |111>, 3 CCZs become Cliffords so out_merged=2, while Branch 0
+    # splits into max_sub_size=16 leaves (total raw_out peak=32, sub_cap=ceil(16/4)=4 > max(src=3, merged=2)).
+    c_pre = stim.Circuit("""
+        R 0 1 2 3 4 5 6 7 8 9 10 11 12 13
+        H 0 1 2 3 4 6 7 8 9 10 11 12 13
+        H 5
+        I[CCZ] 4 0 5
+        H 5
+        I[CCZ] 5 1 2
+        H 5
+        I[CCZ] 4 0 5
+        H 5
+        H 4
+        M 4
+        I[CCZ] 0 3 6
+        I[CCZ] 1 7 8
+        I[CCZ] 2 9 10
+        I[CCZ] 11 12 13
+    """)
+    sim_w = MagicsideSimulator(c_pre, batch_size=64, seed=1, max_components=256, _engine="branches", _probe=False)
+    sim_w.run()
+    recs = sim_w.get_final_measurement_records()
+    idx1 = int(np.flatnonzero(recs[:, 0])[0])
+    assert sim_w._branch_batch is not None and sim_w._branch_store is not None
+    nid = int(sim_w._branch_batch.node[idx1])
+    fx1 = sim_w._branch_batch.fx[idx1].copy()
+    fz1 = sim_w._branch_batch.fz[idx1].copy()
+    assert sim_w._branch_store.native.node_info(nid) == (3, 28, 3)
+
+    # Warm-cache MX 0 (both meas and peek share pauli_eid) at high cap 256.
+    sim_w._branch_batch.node[:] = nid
+    sim_w._branch_batch.fx[:] = fx1
+    sim_w._branch_batch.fz[:] = fz1
+    sim_w._branch_batch.peak[:] = 1
+    sim_w._branch_batch.measure_or_reset([(0, "X")], np.random.default_rng(0))
+    ch_ref = int(sim_w._branch_batch.node[0])
+    assert sim_w._branch_store.native.node_info(ch_ref) == (2, 0, 32)
+    assert int(sim_w._branch_batch.peak[0]) == 32
+
+    def _fresh_cold_at(cap: int) -> MagicsideSimulator:
+        sc = MagicsideSimulator(c_pre, batch_size=64, seed=1, max_components=256, _engine="branches", _probe=False)
+        sc.run()
+        assert sc._branch_store is not None and sc._branch_batch is not None
+        sc._branch_store.set_max_components(cap)
+        sc._branch_batch.node[:] = nid
+        sc._branch_batch.fx[:] = fx1
+        sc._branch_batch.fz[:] = fz1
+        return sc
+
+    # At C'=3: src_branch_len=3 <= 3 and out_merged=2 <= 3, YET leaf_limit=4*3=12 < max_sub_size=16.
+    # Both cold miss AND warm hit (meas & peek) MUST raise QueryBudgetExceededError!
+    sc3_p = _fresh_cold_at(3)
+    assert sc3_p._branch_batch is not None
+    with pytest.raises(QueryBudgetExceededError):
+        sc3_p._branch_batch.peek_pauli_born_batch([0], "X")
+    sc3_m = _fresh_cold_at(3)
+    assert sc3_m._branch_batch is not None
+    with pytest.raises(QueryBudgetExceededError):
+        sc3_m._branch_batch.measure_or_reset([(0, "X")], np.random.default_rng(0))
+
+    sim_w._branch_store.set_max_components(3)
+    sim_w._branch_batch.node[:] = nid
+    sim_w._branch_batch.fx[:] = fx1
+    sim_w._branch_batch.fz[:] = fz1
+    with pytest.raises(QueryBudgetExceededError):
+        sim_w._branch_batch.peek_pauli_born_batch([0], "X")
+    with pytest.raises(QueryBudgetExceededError):
+        sim_w._branch_batch.measure_or_reset([(0, "X")], np.random.default_rng(0))
+
+    # At C'=4: sub_cap=4 <= 4 and out_merged=2 <= 4 (while transient peak=32 > 4).
+    # Both cold miss AND warm hit (meas & peek) MUST succeed, preserving peak=32!
+    sc4 = _fresh_cold_at(4)
+    assert sc4._branch_batch is not None
+    p1_cold = sc4._branch_batch.peek_pauli_born_batch([0], "X")
+    assert float(p1_cold[0, 0]) == pytest.approx(0.5, abs=1e-12)
+    sc4._branch_batch.peak[:] = 1
+    sc4._branch_batch.measure_or_reset([(0, "X")], np.random.default_rng(0))
+    assert int(sc4._branch_batch.peak[0]) == 32
+
+    sim_w._branch_store.set_max_components(4)
+    sim_w._branch_batch.node[:] = nid
+    sim_w._branch_batch.fx[:] = fx1
+    sim_w._branch_batch.fz[:] = fz1
+    p1_warm = sim_w._branch_batch.peek_pauli_born_batch([0], "X")
+    assert float(p1_warm[0, 0]) == pytest.approx(0.5, abs=1e-12)
+    sim_w._branch_batch.peak[:] = 1
+    sim_w._branch_batch.measure_or_reset([(0, "X")], np.random.default_rng(0))
+    assert int(sim_w._branch_batch.peak[0]) == 32
+
+
+@pytest.mark.slow
+def test_r3_300_random_circuits_warm_cold_cap_symmetry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 (slow): 300 random circuits x caps (2, 4, 8) agree on switches, records, and raise mode warm vs cold."""
+    rng = np.random.default_rng(2026)
+    mismatches: list[str] = []
+    for i in range(300):
+        circ = _gen_r3_random_circuit(rng, nmax=5)
+        for cap in (2, 4, 8):
+            rec_w, sw_w, err_w = _run_warm_or_cold(circ, cap, cold=False, monkeypatch=monkeypatch)
+            rec_c, sw_c, err_c = _run_warm_or_cold(circ, cap, cold=True, monkeypatch=monkeypatch)
+            assert not err_w and not err_c, f"unexpected error at i={i}, cap={cap}"
+            assert rec_w is not None and rec_c is not None
+            if not np.array_equal(rec_w, rec_c):
+                mismatches.append(f"i={i} cap={cap}: records differed")
+            if sw_w != sw_c:
+                mismatches.append(f"i={i} cap={cap}: switched_warm={sw_w} != switched_cold={sw_c}")
+            _, _, raise_w = _run_warm_or_cold(
+                circ, cap, cold=False, raise_mode=True, monkeypatch=monkeypatch
+            )
+            _, _, raise_c = _run_warm_or_cold(
+                circ, cap, cold=True, raise_mode=True, monkeypatch=monkeypatch
+            )
+            if raise_w != raise_c:
+                mismatches.append(f"i={i} cap={cap}: raise_warm={raise_w} != raise_cold={raise_c}")
+    assert not mismatches, f"{len(mismatches)} warm/cold cap mismatches: {mismatches[:10]}"
+
+
+
 
 
