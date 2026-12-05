@@ -9,7 +9,9 @@ Leakage tags start with `LEAKAGE` or `CONDITIONED_ON`, to make them easy to noti
 parsing a tag you don't care about. The four engine-specific handlers are exported at the `stimside`
 package root as `LeakageUint8Flip`, `LeakageUint8Tableau`, `LeakageUint8Coset`, and `LeakageUint8Magic`
 (the older names `LeakageUint8` and `CompiledLeakageUint8` remain only as aliases of the `Flip` and `Tableau`
-classes inside the `leakage_uint8_flip` and `leakage_uint8_tableau` submodules, and are not exported at the package root).
+classes inside the `leakage_uint8_flip` and `leakage_uint8_tableau` submodules, and are not exported at the package root;
+`LeakageUint8Flip(skip_leaked_gates=True)` compiles to `CompiledLeakageUint8FlipSkip`, which lives in
+`stimside.op_handlers.leakage_handlers.leakage_uint8_flip_skip` and is not exported at the package root).
 
 The leakage tags follow the general form:
 
@@ -29,7 +31,9 @@ Arguments look like:
 
     (p, 2-->X) = if first qubit is in 2, do X_ERROR(p) to the second qubit
 
-The controlling leakage state must be a leaked state, an integer from 2 to 9.
+The controlling leakage state must be a leaked state, an integer from 2 to 9. Supported in `FlipsideSimulator`
+in both default (`skip_leaked_gates=False`) and skip (`skip_leaked_gates=True`) modes (acts on the target
+qubit regardless of target leak state whenever the control matches).
 
 #### LEAKAGE_TRANSITION_1
 Apply transitions from single qubit leakage states to other single qubit leakage states
@@ -55,7 +59,8 @@ specific matching processes `(p0, 0-->2)` and `(p1, 1-->2)`.
 #### LEAKAGE_TRANSITION_Z
 
 As with `LEAKAGE_TRANSITION_1`, except supports transitions into known qubit Z states.
-This tag is only valid in circuit locations where the Z state of the qubit is known under error-free execution.
+In default `FlipsideSimulator` (`skip_leaked_gates=False`), this tag is only valid in circuit locations where
+the Z state of the qubit is known under error-free execution.
 
 `0` and `1` are valid state arguments.
 Processes with these states as inputs will occur only when the qubit is in the given known state.
@@ -63,9 +68,13 @@ Processes with these states as outputs will prepare the qubit into that state, u
 
     (p, 0-->2) (p, 2-->1)
 
-As such, this gate is implementable only by simulators and in circuit locations where the single qubit Z state is known.
+As such, in default mode (`skip_leaked_gates=False`), this gate is implementable only by simulators and in
+circuit locations where the single qubit Z state is known. `LeakageUint8Flip(skip_leaked_gates=True)` rejects
+`LEAKAGE_TRANSITION_Z` with `FrameExactnessError` (reason code `UNSUPPORTED_TAG`); use `LEAKAGE_TRANSITION_1`
+with the same arguments instead, which needs no known Z state (write `R[LEAKAGE_TRANSITION_Z: ...] q` as
+`R q` followed by `I[LEAKAGE_TRANSITION_1: ...] q`).
 
-Unlike `LEAKAGE_TRANSITION_1`, we permit description of non-leakage state transitions as well,
+Like `LEAKAGE_TRANSITION_1`, it accepts non-leakage state transitions as well,
 permitting you to implement arbitrary state dependant behaviour.
 
     (p, 0-->1), (p, 1-->0)
@@ -120,6 +129,9 @@ like `LEAKAGE_TRANSITIONS_UZ` or `LEAKAGE_TRANSITIONS_ZZ`, reach out.
 #### LEAKAGE_PROJECTION_Z
 
 This tag can be applied to `M`/`MZ`, `MR`/`MRZ`, `MX`, `MY`, `MRX` and `MRY` gates, and determines the classical outcome of the measurement.
+Under `FlipsideSimulator` with `LeakageUint8Flip(skip_leaked_gates=True)`, `MY` and `MRY` are rejected by the frame-exactness
+certificate (`Y_BASIS`), and `M`/`MZ`/`MR`/`MRZ`/`MX`/`MRX` are supported with asymmetric `0`/`1` readout without requiring a
+definite noiseless state in the measurement basis.
 In particular, it does not change the leakage state of involved qubits.
 
 Arguments look like:
@@ -151,7 +163,9 @@ only allowed on `SWAP`. An untagged `SWAP` never moves leakage states.
 
 `TablesideSimulator`, `CosetsideSimulator`, and `MagicsideSimulator` apply the computational `SWAP` to every pair,
 leaked qubits included (whatever `unconditional_condition_on_U` is), so a leaked qubit's frozen computational state moves with it.
-`FlipsideSimulator` swaps the Pauli frames. The qubit that receives a leak counts as an unleaked-to-leaked transition,
+`FlipsideSimulator` (default `skip_leaked_gates=False`) swaps the Pauli frames; with `skip_leaked_gates=True`,
+`SWAP[LEAKAGE_SWAP]` always executes (even when a qubit is leaked), moving both the stored frozen frame bits
+and the leakage states. The qubit that receives a leak counts as an unleaked-to-leaked transition,
 so `get_unleaked_to_leaked_records()` over-counts moved leaks. `MarginalLeakageDemGenerator` does not model moved
 leakage: it and the decoders built on it raise `NotImplementedError` for circuits with this tag, except the loss oracle
 (`loss_oracle=True`), which treats it as a plain `SWAP`, with a warning. See "`SWAP[LEAKAGE_SWAP]`" in the top-level
@@ -159,30 +173,34 @@ README.
 
 
 #### Untagged gates on leaked qubits
-`FlipsideSimulator` fully depolarizes a qubit when it leaks and again right after any `M`, `MX`, `MY`, `MR`, `MRX`,
+In default mode (`LeakageUint8Flip()`, `skip_leaked_gates=False`), `FlipsideSimulator` fully depolarizes a qubit when it leaks and again right after any `M`, `MX`, `MY`, `MR`, `MRX`,
 `MRY`, `R`, `RX` or `RY` on it (not after `MPP`, `MXX`, `MYY` or `MZZ`), and applies untagged gates to it as usual
-("scrambled, then applied"). `TablesideSimulator`, `CosetsideSimulator`, and `MagicsideSimulator` freeze its
+("scrambled, then applied"). With `LeakageUint8Flip(skip_leaked_gates=True)`, `FlipsideSimulator` freezes a leaked qubit's
+stored computational state and skips untagged unitary Clifford gates and non-heralded noise on certified CSS-type circuits
+(matching `TablesideSimulator`, `CosetsideSimulator`, and `MagicsideSimulator` default skip rules, and raising
+`FrameExactnessError` at compile time if a circuit falls outside the certified fragment). `TablesideSimulator`, `CosetsideSimulator`, and `MagicsideSimulator` freeze its
 computational state when it leaks. By default (`unconditional_condition_on_U=True`) untagged unitary Clifford gates and
 non-heralded noise then skip it ("skipped"); with `unconditional_condition_on_U=False` they apply to the frozen state
 ("frozen, then applied").
 There is no `LEAKAGE_DEPOLARIZE_1` tag. In `TablesideSimulator`, `CosetsideSimulator`, and `MagicsideSimulator`,
 `DEPOLARIZE1[CONDITIONED_ON_SELF: 2](0.75) q` fully depolarizes `q` in the shots where it is in state 2;
-`FlipsideSimulator` doesn't support `CONDITIONED_ON_SELF`.
+default `FlipsideSimulator` (`skip_leaked_gates=False`) doesn't support `CONDITIONED_ON_SELF`, while
+`FlipsideSimulator` with `LeakageUint8Flip(skip_leaked_gates=True)` does support `DEPOLARIZE1[CONDITIONED_ON_SELF: 2](0.75) q`.
 See "Untagged Instructions on Leaked Qubits" in the top-level README for the details.
 
 #### Per-Engine Tag Support Matrix
 
-| Tag | `Flip` | `Tableau` | `Coset` | `Magic` (`STREAM`+`DIRECT`) | `MarginalLeakageDemGenerator` |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `LEAKAGE_TRANSITION_1` | Yes (`0`/`1` out needs known Z) | Yes | Yes | Yes | Yes (`U`, `2..9` inputs; `0`/`1` inputs raise `NotImplementedError`) |
-| `LEAKAGE_TRANSITION_2` | Yes (`0`/`1`/`X`/`Y`/`Z` out needs known Z) | Yes | Yes | Yes | Yes (1 leaked leg; `0`/`1` inputs raise `NotImplementedError`) |
-| `LEAKAGE_PROJECTION_Z` | Yes (asymmetric `0`/`1` readout needs known Z) | Yes | Yes | Yes | Yes |
-| `LEAKAGE_MEASUREMENT` (`MPAD`) | Yes (`0`,`1`,`2..9`) | Yes (`0`,`1`,`2..9`) | Yes (`0`,`1`,`2..9`) | Yes (`U`,`0`,`1`,`2..9`) | Yes (`0`,`1`,`2..9`) |
-| `LEAKAGE_SWAP` (`SWAP`) | Yes | Yes | Yes | Yes | `loss_oracle=True` only (approx.) |
-| `CONDITIONED_ON_SELF` / `OTHER` / `PAIR` | No | Yes | Yes | Yes | Yes (`U`, `2..9`; `0`/`1` raise `NotImplementedError`) |
-| `LEAKAGE_CONTROLLED_ERROR` | Yes | No | No | No | No (`ValueError`) |
-| `LEAKAGE_TRANSITION_Z` | Yes | No | No | No | No (`ValueError`) |
-| `LEAKAGE_DETECTOR` (`DETECTOR`) | No | Yes (no-op) | Yes (no-op) | No (`ValueError` at run time) | Ignored |
+| Tag | `Flip` (default) | `Flip` (`skip_leaked_gates=True`) | `Tableau` | `Coset` | `Magic` (`STREAM`+`DIRECT`) | `MarginalLeakageDemGenerator` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `LEAKAGE_TRANSITION_1` | Yes (`0`/`1` out needs known Z) | Yes (no known-Z check) | Yes | Yes | Yes | Yes (`U`, `2..9` inputs; `0`/`1` inputs raise `NotImplementedError`) |
+| `LEAKAGE_TRANSITION_2` | Yes (`0`/`1`/`X`/`Y`/`Z` out needs known Z) | Yes (no known-Z check) | Yes | Yes | Yes | Yes (1 leaked leg; `0`/`1` inputs raise `NotImplementedError`) |
+| `LEAKAGE_PROJECTION_Z` | Yes (asymmetric `0`/`1` readout needs known Z) | Yes (`M`/`MZ`/`MR`/`MRZ`/`MX`/`MRX`; `MY`/`MRY` fail `Y_BASIS`) | Yes | Yes | Yes | Yes |
+| `LEAKAGE_MEASUREMENT` (`MPAD`) | Yes (`0`,`1`,`2..9`) | Yes (`0`,`1`,`2..9`) | Yes (`0`,`1`,`2..9`) | Yes (`0`,`1`,`2..9`) | Yes (`U`,`0`,`1`,`2..9`) | Yes (`0`,`1`,`2..9`) |
+| `LEAKAGE_SWAP` (`SWAP`) | Yes | Yes (always executes) | Yes | Yes | Yes | `loss_oracle=True` only (approx.) |
+| `CONDITIONED_ON_SELF` / `OTHER` / `PAIR` | No | Yes (Pauli/noise/`II`/classical-Pauli; pure-`U` self/pair on CSS Cliffords; other tags on `H`-class/2Q Cliffords fail `CONDITIONAL_CLIFFORD`) | Yes | Yes | Yes | Yes (`U`, `2..9`; `0`/`1` raise `NotImplementedError`) |
+| `LEAKAGE_CONTROLLED_ERROR` | Yes | Yes (`II`/`II_ERROR`) | No | No | No | No (`ValueError`) |
+| `LEAKAGE_TRANSITION_Z` | Yes | No (`FrameExactnessError`, `UNSUPPORTED_TAG`; use `LEAKAGE_TRANSITION_1`) | No | No | No | No (`ValueError`) |
+| `LEAKAGE_DETECTOR` (`DETECTOR`) | No | Yes (no-op, requires `: ...` args) | Yes (no-op) | Yes (no-op) | No (`ValueError` at run time) | Ignored |
 
 `LEAKAGE_PROJECTION_Z` and `LEAKAGE_MEASUREMENT` reject a nonzero gate noise argument (e.g.
 `M[LEAKAGE_PROJECTION_Z: (0.9, 2)](0.01) 0`) with a `ValueError`: the simulators would ignore it while
@@ -190,6 +208,6 @@ Stim's DEM keeps it. Put readout errors in the tag's probabilities or in an expl
 
 #### Important Behavioral Notes
 
-* **State Collapse When Conditioning on `0` or `1`**: Conditioning on computational basis states `0` or `1` (in `CONDITIONED_ON_SELF` / `CONDITIONED_ON_OTHER` / `CONDITIONED_ON_PAIR`, `LEAKAGE_TRANSITION_1`, `LEAKAGE_TRANSITION_2`, `LEAKAGE_PROJECTION_Z`, or `LEAKAGE_MEASUREMENT`) in `TablesideSimulator`, `CosetsideSimulator`, and `MagicsideSimulator` projectively collapses any $Z$-basis superposition on the inspected unleaked qubit(s) into `|0>` or `|1>` before evaluating the condition or transition. Use `U` to condition on the unleaked subspace without collapsing superpositions.
-* **`0`/`1` in `LEAKAGE_TRANSITION_1`/`LEAKAGE_TRANSITION_2` on `FlipsideSimulator`**: an input `0`/`1` is matched against the noiseless reference Z value XOR the shot's X frame. A target that is superposed in the noiseless reference is collapsed to `0` there, and each shot gets a 50% Z kick (the measurement back-action). An output `0`/`1` resets the qubit (X frame set so the value is right, plus a 50% Z kick, like `R`). This needs the target's reference Z value to be definite, or collapsed by a `0`/`1` input key of the same instruction; otherwise a `ValueError` is raised.
-* **Repeated Qubit Targets**: Any instruction referencing the same qubit multiple times (such as `CX 0 1 1 0` or `I[LEAKAGE_TRANSITION_1: (p, U-->2)] 0 0`) is processed sequentially in left-to-right target order, matching Stim. Exception: in `CosetsideSimulator` and `MagicsideSimulator`, the `0`/`1` conditions of a conditioned noise channel (e.g. `X_ERROR[CONDITIONED_ON_SELF: 0](p) 0 0`, or a repeated pair in `CONDITIONED_ON_PAIR`) are checked once, for all targets, before the noise is applied, so a repeated qubit does not see the noise applied to its earlier copy; `TablesideSimulator` checks them target group by target group. Separate the copies with `TICK` (stim fuses identical consecutive instructions) to get sequential semantics in all three.
+* **State Collapse When Conditioning on `0` or `1`**: Conditioning on computational basis states `0` or `1` (in `CONDITIONED_ON_SELF` / `CONDITIONED_ON_OTHER` / `CONDITIONED_ON_PAIR`, `LEAKAGE_TRANSITION_1`, `LEAKAGE_TRANSITION_2`, `LEAKAGE_PROJECTION_Z`, or `LEAKAGE_MEASUREMENT`) in `TablesideSimulator`, `CosetsideSimulator`, `MagicsideSimulator`, and `FlipsideSimulator` (with `LeakageUint8Flip(skip_leaked_gates=True)`) projectively collapses any $Z$-basis superposition on the inspected unleaked qubit(s) into `|0>` or `|1>` before evaluating the condition or transition. Use `U` to condition on the unleaked subspace without collapsing superpositions.
+* **`0`/`1` in `LEAKAGE_TRANSITION_1`/`LEAKAGE_TRANSITION_2` on `FlipsideSimulator`**: in default mode (`skip_leaked_gates=False`), an input `0`/`1` is matched against the noiseless reference Z value XOR the shot's X frame. A target that is superposed in the noiseless reference is collapsed to `0` there, and each shot gets a 50% Z kick (the measurement back-action). An output `0`/`1` resets the qubit (X frame set so the value is right, plus a 50% Z kick, like `R`). This needs the target's reference Z value to be definite, or collapsed by a `0`/`1` input key of the same instruction; otherwise a `ValueError` is raised. In skip mode (`skip_leaked_gates=True`), `0`/`1` inputs read the total X frame bit relative to the all-zero static reference with a 50% Z kick, and `0`/`1` outputs reset the qubit without requiring a definite noiseless reference Z value.
+* **Repeated Qubit Targets**: Any instruction referencing the same qubit multiple times (such as `CX 0 1 1 0` or `I[LEAKAGE_TRANSITION_1: (p, U-->2)] 0 0`) is processed sequentially in left-to-right target order, matching Stim. Exception: in `CosetsideSimulator`, `MagicsideSimulator`, and `FlipsideSimulator` with `skip_leaked_gates=True`, the `0`/`1` conditions of a conditioned noise channel (e.g. `X_ERROR[CONDITIONED_ON_SELF: 0](p) 0 0`, or a repeated pair in `CONDITIONED_ON_PAIR`) are checked once, for all targets, before the noise is applied, so a repeated qubit does not see the noise applied to its earlier copy (`CONDITIONED_ON_OTHER` noise channels with fused copies are evaluated copy by copy); `TablesideSimulator` checks them target group by target group. Separate the copies with `TICK` (stim fuses identical consecutive instructions) to get sequential semantics across all four simulators.

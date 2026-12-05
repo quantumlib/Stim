@@ -4,6 +4,9 @@ import numpy as np
 import pytest
 import stim
 
+from stimside.op_handlers.leakage_handlers.frame_exactness import (
+    FrameExactnessError,
+)
 from stimside.op_handlers.leakage_handlers.leakage_uint8_coset import (
     LeakageUint8Coset,
 )
@@ -16,6 +19,10 @@ from stimside.op_handlers.leakage_handlers.leakage_uint8_tableau import (
 from stimside.simulator_coset import CosetsideSimulator
 from stimside.simulator_flip import FlipsideSimulator
 from stimside.simulator_tableau import TablesideSimulator
+
+
+def _flip_skip_handler() -> LeakageUint8Flip:
+    return LeakageUint8Flip(skip_leaked_gates=True)
 
 
 def _run_sim(sim_cls, handler_cls, circuit, *, seed=42, batch_size=4, sync=True):
@@ -50,7 +57,7 @@ def _run_sim(sim_cls, handler_cls, circuit, *, seed=42, batch_size=4, sync=True)
     ],
 )
 def test_conditioning_on_0_or_1_collapses_superposition(tagged_op: str):
-    """Conditioning on 0 or 1 collapses Z-basis superpositions across Tableside and Cosetside."""
+    """Conditioning on 0 or 1 collapses Z-basis superpositions across skip-gate engines."""
     circuit = stim.Circuit(
         f"""
         H 0
@@ -92,6 +99,22 @@ def test_conditioning_on_0_or_1_collapses_superposition(tagged_op: str):
         f"Expected ~0.5 after Z-collapse of |+> in Cosetside for {tagged_op}, got {cos_rate}"
     )
 
+    flip_handler = _flip_skip_handler().compile_op_handler(
+        circuit=circuit, batch_size=num_shots
+    )
+    flip_sim = FlipsideSimulator(
+        circuit,
+        compiled_op_handler=flip_handler,
+        batch_size=num_shots,
+        seed=777,
+    )
+    flip_sim.run()
+    flip_rate = float(np.mean(flip_sim.get_final_measurement_records()[:, -1]))
+    assert 0.3 < flip_rate < 0.7, (
+        f"Expected ~0.5 after Z-collapse of |+> in Flipside (skip) for {tagged_op}, "
+        f"got {flip_rate}"
+    )
+
 
 def test_repeated_qubit_targets_processed_in_order():
     """Instructions with repeated targets are processed sequentially in target order across engines."""
@@ -124,16 +147,20 @@ def test_repeated_qubit_targets_processed_in_order():
         assert np.all(recs[:, 0] == False)
         assert np.all(recs[:, 1] == True)
 
+    with pytest.raises(FrameExactnessError, match="NON_CSS_GATE"):
+        _flip_skip_handler().compile_op_handler(circuit=c_cx, batch_size=4)
+
     c_trans = stim.Circuit(
         """
         I[LEAKAGE_TRANSITION_1: (1.0, U-->2) (1.0, 2-->3)] 0 0
         M[LEAKAGE_PROJECTION_Z: (0.0, 0) (0.0, 1) (0.0, 2) (1.0, 3)] 0
         """
     )
-    for sim_cls, factory_cls in [
-        (FlipsideSimulator, LeakageUint8Flip),
-        (TablesideSimulator, LeakageUint8Tableau),
-        (CosetsideSimulator, LeakageUint8Coset),
+    for label, sim_cls, factory_cls in [
+        ("FlipsideSimulator", FlipsideSimulator, LeakageUint8Flip),
+        ("FlipsideSimulator(skip)", FlipsideSimulator, _flip_skip_handler),
+        ("TablesideSimulator", TablesideSimulator, LeakageUint8Tableau),
+        ("CosetsideSimulator", CosetsideSimulator, LeakageUint8Coset),
     ]:
         b_size = 1 if sim_cls is TablesideSimulator else 4
         handler = factory_cls().compile_op_handler(
@@ -145,7 +172,7 @@ def test_repeated_qubit_targets_processed_in_order():
         sim.run()
         recs = sim.get_final_measurement_records()
         assert np.all(recs[:, 0] == True), (
-            f"Expected state 3 (meas=1) for {sim_cls.__name__}"
+            f"Expected state 3 (meas=1) for {label}"
         )
 
 
@@ -160,6 +187,7 @@ def test_conditioning_01_with_repeated_targets():
     for sim_cls, factory_cls in [
         (TablesideSimulator, LeakageUint8Tableau),
         (CosetsideSimulator, LeakageUint8Coset),
+        (FlipsideSimulator, _flip_skip_handler),
     ]:
         b_size = 1 if sim_cls is TablesideSimulator else 8
         handler = factory_cls().compile_op_handler(
@@ -195,6 +223,8 @@ def test_conditioning_01_with_repeated_targets():
     assert np.any(recs == False) and np.any(recs == True), (
         "Expected non-deterministic outcome for H[CONDITIONED_ON_SELF: 1] 0 0"
     )
+    with pytest.raises(FrameExactnessError, match="CONDITIONAL_CLIFFORD"):
+        _flip_skip_handler().compile_op_handler(circuit=c2, batch_size=64)
 
     c3 = stim.Circuit(
         """
@@ -205,6 +235,7 @@ def test_conditioning_01_with_repeated_targets():
     for sim_cls, factory_cls in [
         (TablesideSimulator, LeakageUint8Tableau),
         (CosetsideSimulator, LeakageUint8Coset),
+        (FlipsideSimulator, _flip_skip_handler),
     ]:
         b_size = 1 if sim_cls is TablesideSimulator else 8
         handler = factory_cls().compile_op_handler(
@@ -231,6 +262,7 @@ def test_leakage_transition_2_single_leg_collapse():
     for sim_cls, factory_cls in [
         (TablesideSimulator, LeakageUint8Tableau),
         (CosetsideSimulator, LeakageUint8Coset),
+        (FlipsideSimulator, _flip_skip_handler),
     ]:
         b_size = 1 if sim_cls is TablesideSimulator else 32
         handler = factory_cls().compile_op_handler(
@@ -489,12 +521,15 @@ def test_repeated_targets_in_leakage_projection_z_and_mr():
         (TablesideSimulator, LeakageUint8Tableau),
         (CosetsideSimulator, LeakageUint8Coset),
         (FlipsideSimulator, LeakageUint8Flip),
+        (FlipsideSimulator, _flip_skip_handler),
     ]:
-        _, rec, _, _, _ = _run_sim(
+        _, rec, det, obs, _ = _run_sim(
             sim_cls, h_cls, c_nosync, seed=12, batch_size=4, sync=False
         )
         for b in range(4):
             assert rec[b].tolist() == [True, False, True, True]
+        assert det.shape == (4, 1) and not np.any(det)
+        assert obs.shape == (4, 1) and not np.any(obs)
 
 
 @pytest.mark.parametrize(
@@ -638,11 +673,16 @@ def test_zero_target_leakage_projection_is_a_no_op_on_all_engines(body: str):
         (CosetsideSimulator, LeakageUint8Coset, False),
         (CosetsideSimulator, LeakageUint8Coset, True),
         (FlipsideSimulator, LeakageUint8Flip, False),
+        (FlipsideSimulator, _flip_skip_handler, False),
         (MagicsideSimulator, LeakageUint8Magic, False),
         (MagicsideSimulator, LeakageUint8Magic, True),
     ]:
         _, rec, _, _, _ = _run_sim(sim_cls, h_cls, circuit, sync=sync)
-        assert rec.shape == (4, 2) and not np.any(rec), (sim_cls.__name__, sync)
+        assert rec.shape == (4, 2) and not np.any(rec), (
+            sim_cls.__name__,
+            h_cls.__name__,
+            sync,
+        )
 
 
 @pytest.mark.parametrize("swap", [False, True])
@@ -668,18 +708,30 @@ def test_overlapping_transition_keys_apply_in_order_on_all_engines(swap: bool):
         tab.run()
         tab_states.append(int(tab_h.state[0]))
     samples.append(("tableside B=1", np.array(tab_states)))
-    for sim_cls, h_cls, sync in [
-        (CosetsideSimulator, LeakageUint8Coset, False),
-        (CosetsideSimulator, LeakageUint8Coset, True),
-        (MagicsideSimulator, LeakageUint8Magic, False),
-        (MagicsideSimulator, LeakageUint8Magic, True),
-        (FlipsideSimulator, LeakageUint8Flip, False),
+    for label, sim_cls, h_cls, sync in [
+        ("CosetsideSimulator sync=False", CosetsideSimulator, LeakageUint8Coset, False),
+        ("CosetsideSimulator sync=True", CosetsideSimulator, LeakageUint8Coset, True),
+        ("MagicsideSimulator sync=False", MagicsideSimulator, LeakageUint8Magic, False),
+        ("MagicsideSimulator sync=True", MagicsideSimulator, LeakageUint8Magic, True),
+        ("FlipsideSimulator sync=False", FlipsideSimulator, LeakageUint8Flip, False),
+        (
+            "FlipsideSimulator(skip) sync=False",
+            FlipsideSimulator,
+            _flip_skip_handler,
+            False,
+        ),
     ]:
         handler = h_cls().compile_op_handler(circuit=circuit, batch_size=2000)
         kwargs = {"sync_tableside_rng": True} if sync else {}
-        sim = sim_cls(circuit, compiled_op_handler=handler, batch_size=2000, seed=11, **kwargs)
+        sim = sim_cls(
+            circuit, compiled_op_handler=handler, batch_size=2000, seed=11, **kwargs
+        )
         sim.run()
-        samples.append((f"{sim_cls.__name__} sync={sync}", np.asarray(handler.state)[0]))
+        state = handler.state
+        if h_cls is _flip_skip_handler:
+            assert state.shape == (1, 2000) and state.dtype == np.uint8
+            assert not state.flags.writeable
+        samples.append((label, np.asarray(state)[0]))
     for name, states in samples:
         for state, p in want.items():
             sigma = (p * (1 - p) / len(states)) ** 0.5

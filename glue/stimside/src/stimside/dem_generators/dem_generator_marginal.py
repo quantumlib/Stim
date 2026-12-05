@@ -228,10 +228,10 @@ class MarginalLeakageDemGenerator:
     """Per-shot DEM generator implementing the marginal leakage decoder's DEMs.
 
     Pass an instance to the samplers as ``MarginalDecoder(dem_gen=...)`` (the
-    ``dem_decoder`` of ``TablesideSampler``, ``CosetsideSampler``, or
-    ``MagicsideSampler``; ``FlipsideSampler`` rejects ``MarginalDecoder``, because
-    these DEMs model leaked qubits as frozen but ``FlipsideSimulator`` depolarizes
-    them). Called with a circuit and its
+    ``dem_decoder`` of ``TablesideSampler``, ``CosetsideSampler``, ``MagicsideSampler``,
+    or ``FlipsideSampler`` with ``LeakageUint8Flip(skip_leaked_gates=True)``; default
+    ``FlipsideSampler`` rejects ``MarginalDecoder``, because these DEMs model leaked
+    qubits as frozen but default ``FlipsideSimulator`` depolarizes them). Called with a circuit and its
     ``(shots, measurements)`` measurement records, it returns one DEM per shot
     (a single DEM for 1D records), built from the ``MPAD[LEAKAGE_MEASUREMENT...]``
     flags of that shot.

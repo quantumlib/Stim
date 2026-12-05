@@ -338,3 +338,283 @@ def test_leakage_transition_z_in_flipside_simulator() -> None:
     assert res is not None
     for arr in res:
         np.testing.assert_array_equal(arr, np.array([3], dtype=np.int64))
+
+
+def _build_flip_skip_sim(
+    circuit: stim.Circuit,
+    batch_size: int = 4,
+    seed: int = 42,
+    record_unleaked_to_leaked: bool = True,
+) -> FlipsideSimulator:
+    coh = LeakageUint8Flip(skip_leaked_gates=True).compile_op_handler(
+        circuit=circuit, batch_size=batch_size
+    )
+    return FlipsideSimulator(
+        circuit=circuit,
+        compiled_op_handler=coh,
+        batch_size=batch_size,
+        seed=seed,
+        record_unleaked_to_leaked=record_unleaked_to_leaked,
+    )
+
+
+def test_skip_mode_default_flag_disabled_and_raises() -> None:
+    circuit = stim.Circuit(
+        """
+        R 0
+        I[LEAKAGE_TRANSITION_1: (1.0, U-->2)] 0
+        M 0
+        """
+    )
+    sim = _build_flip_skip_sim(circuit, record_unleaked_to_leaked=False)
+    assert sim.record_unleaked_to_leaked is False
+    assert sim.run() is None
+    with pytest.raises(ValueError, match="record_unleaked_to_leaked=False"):
+        sim.get_unleaked_to_leaked_records()
+    with pytest.raises(ValueError, match="record_unleaked_to_leaked=False"):
+        sim.get_unleaked_to_leaked_op_indices()
+    with pytest.raises(ValueError, match="record_unleaked_to_leaked=False"):
+        _ = sim.unleaked_to_leaked_records
+
+
+def test_skip_mode_only_unleaked_to_leaked_transitions_recorded() -> None:
+    """Skip-mode matches [6, 10, 10, 11] at odd batch_size=3 and clears cleanly."""
+    circuit = stim.Circuit(
+        """
+        QUBIT_COORDS(0, 0) 0
+        QUBIT_COORDS(1, 0) 1
+        QUBIT_COORDS(2, 0) 2
+        R 0 1 2
+        TICK
+        II[LEAKAGE_TRANSITION_2: (1.0, U_U-->D_D)] 0 1
+        I[LEAKAGE_TRANSITION_1: (1.0, U-->2)] 0
+        I[LEAKAGE_TRANSITION_1: (1.0, 2-->3)] 0
+        I[LEAKAGE_TRANSITION_1: (1.0, 3-->2)] 0
+        I[LEAKAGE_TRANSITION_1: (1.0, 2-->0)] 0
+        II[LEAKAGE_TRANSITION_2: (1.0, U_U-->2_2)] 0 1
+        II[LEAKAGE_TRANSITION_2: (1.0, 2_U-->3_2)] 0 2
+        M 0 1 2
+        """
+    )
+    expected = np.array([6, 10, 10, 11], dtype=np.int64)
+    sim = _build_flip_skip_sim(circuit, batch_size=3, seed=7)
+    for it in range(2):
+        if it > 0:
+            sim.clear()
+            assert all(len(a) == 0 for a in sim.get_unleaked_to_leaked_records())
+        res = sim.run()
+        assert res is not None and len(res) == 3
+        for arr in res:
+            assert arr.dtype == np.int64
+            np.testing.assert_array_equal(arr, expected)
+
+
+def test_skip_mode_unrolled_repeat_and_fused_mode_b() -> None:
+    """Skip-mode handles REPEAT indexing and 1-->2 mode-B transitions identically."""
+    rep_circuit = stim.Circuit(
+        """
+        QUBIT_COORDS(0, 0) 0
+        QUBIT_COORDS(1, 0) 1
+        R 0 1
+        SHIFT_COORDS(0, 1)
+        TICK
+        REPEAT 3 {
+            SHIFT_COORDS(0, 1)
+            X 0
+            I[LEAKAGE_TRANSITION_1: (1.0, U-->2)] 0
+            M[LEAKAGE_PROJECTION_Z: (1.0, 2)] 0
+            DETECTOR(0, 0) rec[-1]
+            I[LEAKAGE_TRANSITION_1: (1.0, 2-->0)] 0
+            TICK
+        }
+        II[LEAKAGE_TRANSITION_2: (1.0, U_U-->2_D)] 0 1
+        M 0 1
+        OBSERVABLE_INCLUDE(0) rec[-1]
+        """
+    )
+    unrolled = unroll_circuit(rep_circuit)
+    exp_rep = np.array(
+        [i for i, op in enumerate(unrolled) if "U-->2" in op.tag or "U_U-->2_D" in op.tag],
+        dtype=np.int64,
+    )
+    sim_rep = _build_flip_skip_sim(rep_circuit, batch_size=5, seed=11)
+    res_rep = sim_rep.run()
+    assert res_rep is not None
+    for arr in res_rep:
+        np.testing.assert_array_equal(arr, exp_rep)
+
+    mode_b = stim.Circuit(
+        """
+        QUBIT_COORDS(0, 0) 0
+        QUBIT_COORDS(1, 0) 1
+        R 0 1
+        REPEAT 3 {
+            SHIFT_COORDS(0, 1)
+            X 0
+            I[LEAKAGE_TRANSITION_1: (1.0, 1-->2)] 0
+            M[LEAKAGE_PROJECTION_Z: (1.0, 2)] 0
+            DETECTOR(0, 0) rec[-1]
+            I[LEAKAGE_TRANSITION_1: (1.0, 2-->0)] 0
+            TICK
+        }
+        """
+    )
+    exp_b = np.array(
+        [i for i, op in enumerate(unroll_circuit(mode_b)) if "1-->2" in op.tag],
+        dtype=np.int64,
+    )
+    sim_b = _build_flip_skip_sim(mode_b, batch_size=7, seed=19)
+    res_b = sim_b.run()
+    assert res_b is not None
+    for arr in res_b:
+        np.testing.assert_array_equal(arr, exp_b)
+
+
+def test_skip_mode_ltz_lswap_repeated_and_empty_targets() -> None:
+    """Explicit u2l checks: LTZ rewrites (LTZ is rejected in skip mode), LSWAP, fused/empty."""
+    # I[LEAKAGE_TRANSITION_Z] rewritten as I[LEAKAGE_TRANSITION_1] with the same arguments
+    c_itz = stim.Circuit(
+        "R 0 1\nX 0\nTICK\n"
+        "I[LEAKAGE_TRANSITION_1: (1.0, 1-->2), (0.0, 0-->2)] 0 1\nM 0 1"
+    )
+    res = _build_flip_skip_sim(c_itz, batch_size=3, seed=99).run()
+    assert res is not None
+    for arr in res:
+        np.testing.assert_array_equal(arr, np.array([3], dtype=np.int64))
+
+    # Fused R[LEAKAGE_TRANSITION_Z] 0 0 (default mode resets before each copy) matches its
+    # skip-mode rewrite R 0 + I[LEAKAGE_TRANSITION_1] 0, twice (must stay unleaked!)
+    c_rtz_bug2 = stim.Circuit(
+        "R[LEAKAGE_TRANSITION_Z: (1.0, 0-->1) (1.0, 1-->2)] 0 0\n"
+        "M[LEAKAGE_PROJECTION_Z: (0.0, 0) (0.0, 1) (1.0, 2)] 0"
+    )
+    c_rt1_bug2 = stim.Circuit(
+        "R 0\nI[LEAKAGE_TRANSITION_1: (1.0, 0-->1) (1.0, 1-->2)] 0\n"
+        "R 0\nI[LEAKAGE_TRANSITION_1: (1.0, 0-->1) (1.0, 1-->2)] 0\n"
+        "M[LEAKAGE_PROJECTION_Z: (0.0, 0) (0.0, 1) (1.0, 2)] 0"
+    )
+    res_def = _build_flip_sim(c_rtz_bug2, batch_size=5, seed=3).run()
+    res_skip = _build_flip_skip_sim(c_rt1_bug2, batch_size=5, seed=3).run()
+    assert res_def is not None and res_skip is not None
+    for a, b in zip(res_skip, res_def):
+        np.testing.assert_array_equal(a, np.array([], dtype=np.int64))
+        np.testing.assert_array_equal(a, b)
+
+    # SWAP[LEAKAGE_SWAP] u2l semantics matching Cosetside
+    for body, expected_list in (
+        ("R 0 1\nI[LEAKAGE_TRANSITION_1: (1.0, U-->2)] 0\nSWAP[LEAKAGE_SWAP] 0 1", [1, 2]),
+        ("R 0 1\nI[LEAKAGE_TRANSITION_1: (1.0, U-->2)] 0\nSWAP[LEAKAGE_SWAP] 0 1 0 1", [1]),
+        ("R 0 1\nI[LEAKAGE_TRANSITION_1: (1.0, U-->2)] 0 1\nSWAP[LEAKAGE_SWAP] 0 1", [1, 1]),
+        (
+            "R 0 1 2\nI[LEAKAGE_TRANSITION_1: (1.0, U-->2)] 0\nSWAP[LEAKAGE_SWAP] 0 1 1 2",
+            [1, 2],
+        ),
+        ("R 0\nI[LEAKAGE_TRANSITION_1: (1.0, U-->2) (1.0, 2-->0)] 0 0", []),
+        ("R 0\nI[LEAKAGE_TRANSITION_1: (1.0, U-->2)] 0 0", [1]),
+    ):
+        circ = stim.Circuit(body)
+        expected = np.array(expected_list, dtype=np.int64)
+        rs = _build_flip_skip_sim(circ, batch_size=7, seed=13).run()
+        rc = _build_coset_sim(circ, batch_size=7, seed=13).run()
+        assert rs is not None and rc is not None
+        for a, b in zip(rs, rc):
+            np.testing.assert_array_equal(a, expected)
+            np.testing.assert_array_equal(a, b)
+
+    # Zero-target tagged transitions/swaps are no-ops in skip mode (skip Cosetside comparison
+    # due to pre-existing empty np.unique([]) float64 indexing in transition_effects.py:251).
+    for body in (
+        "R 0\nI[LEAKAGE_TRANSITION_1: (1.0, U-->2)]",
+        "R 0 1\nSWAP[LEAKAGE_SWAP]",
+    ):
+        rs = _build_flip_skip_sim(stim.Circuit(body), batch_size=7, seed=13).run()
+        assert rs is not None
+        for arr in rs:
+            np.testing.assert_array_equal(arr, np.array([], dtype=np.int64))
+
+
+def _sample_f4_circuit(rng: np.random.Generator) -> stim.Circuit:
+    n = int(rng.integers(2, 6))
+    length = int(rng.integers(6, 30))
+    lab = [int(v) for v in rng.integers(0, 2, n)]
+    h_class = ("H", "SQRT_Y", "SQRT_Y_DAG", "H_NXZ")
+    eq2 = ("CX", "XCZ", "SWAP", "CXSWAP", "SWAPCX")
+    neq2 = ("CZ", "XCX")
+    meas = ("M", "MX", "R", "RX", "MR", "MRX", "MF", "MRF")
+    t1_pool = ("U-->2", "U-->2", "2-->0", "2-->1", "2-->U", "U-->0", "U-->1")
+    t2_pool = ("U_U-->2_D", "U_U-->V_X", "2_U-->U_Z")
+    c = stim.Circuit()
+    for _ in range(length):
+        if rng.random() < 0.3:
+            if rng.random() < 0.2:
+                a, b = (int(v) for v in rng.choice(n, 2, replace=False))
+                spec = t2_pool[int(rng.integers(len(t2_pool)))]
+                c.append("II", [a, b], tag=f"LEAKAGE_TRANSITION_2: (1.0, {spec})")
+            else:
+                spec = t1_pool[int(rng.integers(len(t1_pool)))]
+                c.append("I", [int(rng.integers(n))], tag=f"LEAKAGE_TRANSITION_1: (1.0, {spec})")
+            continue
+        u = rng.random()
+        tagged = rng.random() < 0.5
+        if u < 0.22:
+            q = int(rng.integers(n))
+            c.append(
+                h_class[int(rng.integers(len(h_class)))],
+                [q],
+                tag="CONDITIONED_ON_SELF: U" if tagged else "",
+            )
+            lab[q] ^= 1
+        elif u < 0.30:
+            c.append(("X", "Y", "Z")[int(rng.integers(3))], [int(rng.integers(n))])
+        elif u < 0.74:
+            a, b = (int(v) for v in rng.choice(n, 2, replace=False))
+            if rng.random() < 0.12:
+                c.append("SWAP", [a, b], tag="LEAKAGE_SWAP")
+                lab[a], lab[b] = lab[b], lab[a]
+            else:
+                pool = eq2 if lab[a] == lab[b] else neq2
+                c.append(
+                    pool[int(rng.integers(len(pool)))],
+                    [a, b],
+                    tag="CONDITIONED_ON_PAIR: (U, U)" if tagged else "",
+                )
+        else:
+            q = int(rng.integers(n))
+            kind = meas[int(rng.integers(len(meas)))]
+            if kind in ("MF", "MRF"):
+                c.append(
+                    "M" if kind == "MF" else "MR",
+                    [q],
+                    tag="LEAKAGE_PROJECTION_Z: (1.0, 2)",
+                )
+            else:
+                c.append(kind, [q])
+            lab[q] = int(rng.integers(2))
+    for q in range(n):
+        c.append("M", [q])
+    return c
+
+
+def _run_f4_parity(seed: int, count: int, batch_size: int) -> None:
+    rng = np.random.default_rng(seed)
+    for i in range(count):
+        c = _sample_f4_circuit(rng)
+        mine = _build_flip_skip_sim(c, batch_size=batch_size, seed=i).run()
+        theirs = _build_coset_sim(c, batch_size=batch_size, seed=i).run()
+        assert mine is not None and theirs is not None
+        assert len(mine) == len(theirs) == batch_size
+        for a, b in zip(mine, theirs):
+            np.testing.assert_array_equal(a, b, err_msg=f"F4 mismatch at i={i}:\n{c}")
+
+
+def test_skip_mode_f4_parity_vs_cosetside_fast() -> None:
+    """Fast F4 check: 30 deterministic random circuits at batch_size=64 plus odd batch_size=7."""
+    _run_f4_parity(seed=2027, count=30, batch_size=64)
+    _run_f4_parity(seed=2029, count=6, batch_size=7)
+
+
+@pytest.mark.slow
+def test_skip_mode_f4_parity_vs_cosetside_slow() -> None:
+    """Full prototype F4 sweep: 300 deterministic circuits at batch_size=64 vs Cosetside."""
+    _run_f4_parity(seed=2026, count=300, batch_size=64)
+

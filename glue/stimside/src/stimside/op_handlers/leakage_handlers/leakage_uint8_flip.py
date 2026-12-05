@@ -20,6 +20,9 @@ from stimside.op_handlers.leakage_handlers.leakage_parameters import (
 from stimside.op_handlers.leakage_handlers.leakage_tag_parsing_flip import (
     parse_leakage_in_circuit,
 )
+from stimside.op_handlers.leakage_handlers.leakage_uint8_flip_skip import (
+    CompiledLeakageUint8FlipSkip,
+)
 from stimside.op_handlers.leakage_handlers.tag_registry import check_tag_qubits
 from stimside.op_handlers.leakage_handlers.transition_effects import (
     meas_basis,
@@ -46,11 +49,23 @@ class LeakageUint8Flip(OpHandler["FlipsideSimulator"]):
 
     We reserve state == 0 for computational states and avoid ever setting state == 1.
     This means state == 2 is the 2 state, state == 3 is the 3 state, etc.
+
+    When ``skip_leaked_gates=True``, compiled circuits are certified via
+    ``check_frame_exact`` and simulated using the skip-gate leakage rules (a leaked
+    qubit is frozen at its stored computational state and untagged gates skip it),
+    raising ``FrameExactnessError`` if the circuit is outside the certified fragment.
     """
 
+    skip_leaked_gates: bool = False
+
     def compile_op_handler(
-            self, *, circuit: stim.Circuit, batch_size: int
-            ) -> "CompiledLeakageUint8Flip":
+        self, *, circuit: stim.Circuit, batch_size: int
+    ) -> CompiledLeakageUint8Flip | CompiledLeakageUint8FlipSkip:
+        if self.skip_leaked_gates:
+            return CompiledLeakageUint8FlipSkip(
+                circuit=circuit,
+                batch_size=batch_size,
+            )
 
         parsed_ops = parse_leakage_in_circuit(circuit)
         check_tag_qubits(parsed_ops, circuit.num_qubits)

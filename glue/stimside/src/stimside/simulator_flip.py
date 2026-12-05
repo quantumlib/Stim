@@ -4,6 +4,7 @@ from typing import Literal
 import numpy as np
 import stim  # type: ignore[import-untyped]
 
+from stimside._flip.masked_frame import MaskedFrame
 from stimside._flip.sync_reference import compute_sync_reference
 from stimside.op_handlers.abstract_op_handler import CompiledOpHandler
 from stimside.util.circuit import apply_coords_op, check_replay, unroll_circuit
@@ -46,12 +47,36 @@ def _bit_transpose_swar(df_pack: np.ndarray, batch_size: int) -> np.ndarray:
     return out[:batch_size, :]
 
 
+def _as_static_reference(static_ref: object, num_measurements: int) -> np.ndarray:
+    """Validate and return a 1D boolean reference sample without copying when ready."""
+    if (
+        isinstance(static_ref, np.ndarray)
+        and static_ref.dtype == np.bool_
+        and static_ref.ndim == 1
+    ):
+        ref = static_ref
+    else:
+        ref = np.asarray(static_ref, dtype=np.bool_)
+        if ref.ndim != 1:
+            raise ValueError(
+                f"compiled_op_handler.static_reference must be 1D, got shape {ref.shape}."
+            )
+    if len(ref) != num_measurements:
+        raise ValueError(
+            f"compiled_op_handler.static_reference length ({len(ref)}) does not match "
+            f"circuit.num_measurements ({num_measurements})."
+        )
+    return ref
+
+
 class FlipsideSimulator(UnleakedToLeakedRecordsMixin):
     """A fast and convenient correlated error simulator based on stim.FlipSimulator.
 
     Inherits the advantages and disadvantages of a flip simulator:
      - much faster than a tableau simulator (O(1) cost for gates, rather than O(?))
-     - restricted to handling Pauli errors (No clifford errors, no 'CZ gate doesn't occur')
+     - restricted by default to Pauli errors (no Clifford errors, no skipped gates);
+       with `LeakageUint8Flip(skip_leaked_gates=True)`, leaked qubits skip untagged
+       gates via a masked Pauli frame on certified CSS-type circuits.
 
     The FlipsideSimulator has three major additions over the stim.FlipSimulator:
     1. Extra methods and state to help use a FlipSimulator:
@@ -113,15 +138,45 @@ class FlipsideSimulator(UnleakedToLeakedRecordsMixin):
         if isinstance(batch_size, bool) or not isinstance(batch_size, (int, np.integer)) or int(batch_size) <= 0:
             raise ValueError(f"batch_size must be a positive integer, got {batch_size!r}")
         batch_size = int(batch_size)
+        needs_masked_frame = bool(getattr(compiled_op_handler, "needs_masked_frame", False))
+        if needs_masked_frame and disable_stabilizer_randomization:
+            raise ValueError(
+                "disable_stabilizer_randomization=True is not supported with a "
+                "masked-frame (skip-gate) op handler."
+            )
+        if needs_masked_frame:
+            handler_nq = getattr(compiled_op_handler, "num_qubits", None)
+            if handler_nq is not None and int(handler_nq) != circuit.num_qubits:
+                raise ValueError(
+                    f"compiled_op_handler was compiled for num_qubits={int(handler_nq)}, "
+                    f"but circuit has num_qubits={circuit.num_qubits}."
+                )
+            handler_bs = getattr(compiled_op_handler, "batch_size", None)
+            if handler_bs is not None and int(handler_bs) != batch_size:
+                raise ValueError(
+                    f"compiled_op_handler was compiled for batch_size={int(handler_bs)}, "
+                    f"but simulator batch_size={batch_size}."
+                )
+        static_ref = getattr(compiled_op_handler, "static_reference", None)
+        if static_ref is not None:
+            _as_static_reference(static_ref, circuit.num_measurements)
 
+        build_known = bool(compute_known_states) and not needs_masked_frame
         self.circuit = circuit
         # One IR per simulator, built now for the known states, else on first use (`_ir`).
-        self._ir_cache: CircuitIR | None = build_ir(circuit) if compute_known_states else None
+        self._ir_cache: CircuitIR | None = build_ir(circuit) if build_known else None
         self._unrolled_ops: list[stim.CircuitInstruction] = (
             unroll_circuit(circuit)
             if self._ir_cache is None
             else [instr.op for instr in self._ir_cache.instrs]
         )
+        if needs_masked_frame:
+            handler_ops = getattr(compiled_op_handler, "num_instructions", None)
+            if handler_ops is not None and int(handler_ops) != len(self._unrolled_ops):
+                raise ValueError(
+                    f"compiled_op_handler was compiled for {int(handler_ops)} unrolled "
+                    f"instructions, but circuit has {len(self._unrolled_ops)}."
+                )
         self.num_qubits = circuit.num_qubits
 
         self.seed = seed
@@ -137,6 +192,11 @@ class FlipsideSimulator(UnleakedToLeakedRecordsMixin):
             disable_stabilizer_randomization=disable_stabilizer_randomization,
             num_qubits=self.num_qubits,
             seed=self.seed,
+        )
+        self.masked_frame: MaskedFrame | None = (
+            MaskedFrame(self._flip_simulator, self.num_qubits, batch_size)
+            if needs_masked_frame
+            else None
         )
 
         self.np_rng = np.random.default_rng(seed=seed)
@@ -155,7 +215,7 @@ class FlipsideSimulator(UnleakedToLeakedRecordsMixin):
 
         self.compiled_op_handler = compiled_op_handler
 
-        if compute_known_states:
+        if build_known:
             self._known_states_uint8: np.ndarray | None = compute_known_states_uint8(
                 self.circuit, ir=self._ir
             )
@@ -173,6 +233,14 @@ class FlipsideSimulator(UnleakedToLeakedRecordsMixin):
 
     def _precompute_sync_reference(self) -> None:
         if self._reference_sample is not None:
+            return
+        static_ref = getattr(self.compiled_op_handler, "static_reference", None)
+        if static_ref is not None:
+            self._reference_sample = _as_static_reference(
+                static_ref, self.circuit.num_measurements
+            )
+            self._mpad_ref_z = {}
+            self._op_ref_z = {}
             return
         self._reference_sample, self._mpad_ref_z, self._op_ref_z = compute_sync_reference(
             self.num_qubits, compiled_op_handler=self.compiled_op_handler, ir=self._ir
@@ -214,6 +282,8 @@ class FlipsideSimulator(UnleakedToLeakedRecordsMixin):
         Avoid just recreating the simulator, we shouldn't have to redo any configuration steps here
         """
         self._flip_simulator.clear()
+        if self.masked_frame is not None:
+            self.masked_frame.clear()
 
         # clear qubit coords, as these can change during the circuit
         self.qubit_coords: dict[int, list[float]] = {}

@@ -4,6 +4,41 @@ All notable user-visible changes to `stimside` are documented in this file.
 
 ## Unreleased
 
+- **Opt-in skip-gate leakage mode on `FlipsideSimulator` / `FlipsideSampler`
+  (`LeakageUint8Flip(skip_leaked_gates=True)`):**
+  - Added `skip_leaked_gates: bool = False` to `LeakageUint8Flip` (default `False` keeps legacy
+    scrambled/depolarized behavior and seeded golden digests bit-identical; top-level
+    `stimside.__all__` remains at 38 exports).
+  - With `skip_leaked_gates=True`, leaked qubits freeze their stored computational state and
+    untagged unitaries, Pauli noise, classically controlled Paulis, and correlated errors skip
+    leaked targets/pairs, matching the default skip-gate rules of `TablesideSimulator` and
+    `CosetsideSimulator` via a duck-typed bit-packed correction frame
+    (`stimside._flip.masked_frame.MaskedFrame`) and `CompiledLeakageUint8FlipSkip`
+    (`stimside.op_handlers.leakage_handlers.leakage_uint8_flip_skip`). Supports the union of the
+    tableau and flip leakage tag grammars (including `CONDITIONED_ON_SELF` / `_OTHER` / `_PAIR`,
+    `LEAKAGE_CONTROLLED_ERROR`,
+    `LEAKAGE_DETECTOR` no-op, read-only `.state`, `static_reference`, `record_unleaked_to_leaked`,
+    and live `interactive_do` noise-strength replays), except `LEAKAGE_TRANSITION_Z`, which is
+    rejected with `FrameExactnessError` (`UNSUPPORTED_TAG`) in favor of `LEAKAGE_TRANSITION_1` with
+    the same arguments. Raises `ValueError` on
+    `disable_stabilizer_randomization=True`.
+  - Added the linear-time frame-exactness certificate (`check_frame_exact`, `FrameExactnessError`,
+    `FrameExactnessReport`, `Violation`, `classify_1q`, `classify_2q`, `gate_table`,
+    `is_pure_u_condition`, `parse_leakage_tag_skip`, `MAX_REPORTED`) in
+    `stimside.op_handlers.leakage_handlers.frame_exactness`. `compile_op_handler` runs the
+    certificate when `skip_leaked_gates=True` and raises `FrameExactnessError` (a `ValueError`)
+    reporting up to 20 violations (with reason codes `LABEL_CONFLICT`, `NON_CSS_GATE`,
+    `CONDITIONAL_CLIFFORD`, `Y_BASIS`, `PRODUCT_MEASUREMENT`, `NON_CLIFFORD`, `PAULI_OBSERVABLE`,
+    `UNSUPPORTED_TAG`, and `UNSUPPORTED_INSTRUCTION`) and suggesting `TablesideSimulator` /
+    `CosetsideSimulator` or default `LeakageUint8Flip()`.
+  - Updated `FlipsideSampler` to accept `MarginalDecoder` and `BranchAndBoundDecoder` when
+    `skip_leaked_gates=True`, while keeping the fail-closed rejection guard for default
+    `skip_leaked_gates=False` (and updating its message to suggest `skip_leaked_gates=True`) and
+    continuing to reject leakage-event decoders (`loss_oracle=True`, direct or wrapped in
+    `CallableDecoder`) in both modes.
+  - Documented skip-gate mode, certificate reason codes, and simultaneous `0`/`1` condition
+    evaluation on fused conditioned noise channels in `README.md` and
+    `src/stimside/op_handlers/leakage_handlers/README.md`.
 - **Opt-in `fast_leakage=True` mode on `LeakageUint8Tableau`, `LeakageUint8Coset`, and
   `LeakageUint8Magic`:** Added `fast_leakage: bool = False` (default off, leaving default seeded
   outputs bit-exact; keyword-only on the compiled handler classes, whose positional parameters are
