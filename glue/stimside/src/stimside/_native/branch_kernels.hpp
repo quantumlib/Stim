@@ -1644,121 +1644,83 @@ struct MbrStore {
         return ins.first->second;
     }
 
-    inline uint64_t hash_node_support(
+    inline uint64_t hash_node_exact(
         const std::vector<MbrBranch>& branches,
         const std::vector<MbrPending>& pend
     ) const noexcept {
-        uint64_t h_pend = 0ULL;
-        for (const MbrPending& p : pend) {
-            uint64_t hp = splitmix64(
-                static_cast<uint64_t>((p.e & 7U) | ((p.kappa & 3U) << 3U)) + 0x517cc1b727220a95ULL
-            );
-            for (size_t w = 0; w < nw; ++w) {
-                hp = splitmix64(hp ^ splitmix64(p.x[w] + 0x9e3779b97f4a7c15ULL));
-                hp = splitmix64(hp ^ splitmix64(p.z[w] + 0xbf58476d1ce4e5b9ULL));
-            }
-            h_pend += hp;  // commutative mod 2^64: order-independent over commuting pending turns
-        }
-        uint64_t h = splitmix64(h_pend);
-        h = splitmix64(
-            h ^ ((static_cast<uint64_t>(pend.size()) << 32U) ^ static_cast<uint64_t>(branches.size()))
+        static_assert(
+            sizeof(MbrComplex) == 2U * sizeof(double) && sizeof(double) == sizeof(uint64_t),
+            "MbrComplex must be two 64-bit doubles"
+        );
+        uint64_t h = splitmix64(
+            (static_cast<uint64_t>(pend.size()) << 32U) ^ static_cast<uint64_t>(branches.size())
         );
         for (const MbrBranch& br : branches) {
+            uint64_t re_bits = 0ULL;
+            uint64_t im_bits = 0ULL;
+            std::memcpy(&re_bits, &br.w.re, sizeof(uint64_t));
+            std::memcpy(&im_bits, &br.w.im, sizeof(uint64_t));
             h = splitmix64(h ^ static_cast<uint64_t>(br.state_id));
+            h = splitmix64(h ^ splitmix64(re_bits + 0x9e3779b97f4a7c15ULL));
+            h = splitmix64(h ^ splitmix64(im_bits + 0xbf58476d1ce4e5b9ULL));
+        }
+        for (const MbrPending& p : pend) {
+            const uint8_t ke = static_cast<uint8_t>((p.e & 7U) | ((p.kappa & 3U) << 3U));
+            h = splitmix64(h ^ splitmix64(static_cast<uint64_t>(ke) + 0x517cc1b727220a95ULL));
+            for (size_t w = 0; w < nw; ++w) {
+                h = splitmix64(h ^ splitmix64(p.x[w] + 0x9e3779b97f4a7c15ULL));
+                h = splitmix64(h ^ splitmix64(p.z[w] + 0xbf58476d1ce4e5b9ULL));
+            }
         }
         return h;
     }
 
-    inline bool pending_equal_unordered(
-        const MbrNode& cnd,
-        const std::vector<MbrPending>& pend
-    ) const noexcept {
-        const size_t np_sz = pend.size();
-        if (cnd.pend_len != np_sz) return false;
-        if (np_sz == 0U) return true;
-        const size_t stride = 2U * nw;
-        const uint64_t* base_xz = pend_xz_pool.data() + cnd.pend_off * stride;
-        const uint8_t* base_ke = pend_ke_pool.data() + cnd.pend_off;
-        // Fast path: check identical arrival order first.
-        bool same_order = true;
-        for (size_t i = 0; i < np_sz; ++i) {
-            const uint8_t ke = static_cast<uint8_t>((pend[i].e & 7U) | ((pend[i].kappa & 3U) << 3U));
-            if (base_ke[i] != ke
-                || !pauli_xz_equal(
-                    base_xz + i * stride, base_xz + i * stride + nw,
-                    pend[i].x.data(), pend[i].z.data(), nw
-                )) {
-                same_order = false;
-                break;
-            }
-        }
-        if (same_order) return true;
-        if (np_sz == 1U) return false;
-        // Pending (x, z) entries in a node are pairwise distinct; verify set equality.
-        for (size_t i = 0; i < np_sz; ++i) {
-            const uint8_t ke = static_cast<uint8_t>((pend[i].e & 7U) | ((pend[i].kappa & 3U) << 3U));
-            bool found = false;
-            for (size_t j = 0; j < np_sz; ++j) {
-                if (base_ke[j] == ke
-                    && pauli_xz_equal(
-                        base_xz + j * stride, base_xz + j * stride + nw,
-                        pend[i].x.data(), pend[i].z.data(), nw
-                    )) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) return false;
-        }
-        return true;
-    }
-
+    // D6: bit-for-bit interning — merge only when state ids in order, weight bytes (memcmp),
+    // and pending turns in order are identical.
     inline int64_t find_interned_node(
         uint64_t shash,
         const std::vector<MbrBranch>& branches,
         const std::vector<MbrPending>& pend
     ) const noexcept {
-        constexpr double kMergeTol = 1e-10;
+        static_assert(sizeof(MbrComplex) == 2U * sizeof(double), "MbrComplex must be two doubles");
         auto iit = node_intern_head.find(shash);
         if (iit == node_intern_head.end()) return -1;
         const size_t nb_sz = branches.size();
         const size_t np_sz = pend.size();
         if (nb_sz == 0U) return -1;
-        const MbrComplex w0 = branches[0].w;
-        const double a0 = cabs(w0);
-        if (a0 <= 0.0) return -1;
+        const size_t stride = 2U * nw;
         for (int64_t cand_nid = iit->second; cand_nid >= 0;
              cand_nid = node_intern_next[static_cast<size_t>(cand_nid)]) {
             const MbrNode& cnd = nodes[static_cast<size_t>(cand_nid)];
             if (cnd.branch_len != nb_sz || cnd.pend_len != np_sz) continue;
             const MbrBranch* cbr = branch_pool.data() + cnd.branch_off;
-            bool ids_ok = true;
+            bool same = true;
             for (size_t j = 0; j < nb_sz; ++j) {
-                if (cbr[j].state_id != branches[j].state_id) {
-                    ids_ok = false;
+                if (cbr[j].state_id != branches[j].state_id
+                    || std::memcmp(&cbr[j].w, &branches[j].w, sizeof(MbrComplex)) != 0) {
+                    same = false;
                     break;
                 }
             }
-            if (!ids_ok) continue;
-            const MbrComplex c0 = cbr[0].w;
-            const double b0 = cabs(c0);
-            if (b0 <= 0.0) continue;
-            if (std::abs(a0 - b0) > kMergeTol * std::max(1.0, std::max(a0, b0))) continue;
-            if (nb_sz > 1U) {
-                const MbrComplex rel_ph = cscale(cmul(c0, cconj(w0)), 1.0 / (a0 * b0));
-                bool w_ok = true;
-                for (size_t j = 1U; j < nb_sz; ++j) {
-                    const MbrComplex rot = cmul(branches[j].w, rel_ph);
-                    const double diff = cabs(csub(rot, cbr[j].w));
-                    const double scale = std::max(1.0, std::max(cabs(branches[j].w), cabs(cbr[j].w)));
-                    if (diff > kMergeTol * scale) {
-                        w_ok = false;
+            if (!same) continue;
+            if (np_sz > 0U) {
+                const uint64_t* bxz = pend_xz_pool.data() + cnd.pend_off * stride;
+                const uint8_t* bke = pend_ke_pool.data() + cnd.pend_off;
+                for (size_t i = 0; i < np_sz; ++i) {
+                    const uint8_t ke = static_cast<uint8_t>(
+                        (pend[i].e & 7U) | ((pend[i].kappa & 3U) << 3U)
+                    );
+                    if (bke[i] != ke
+                        || !pauli_xz_equal(
+                            bxz + i * stride, bxz + i * stride + nw,
+                            pend[i].x.data(), pend[i].z.data(), nw
+                        )) {
+                        same = false;
                         break;
                     }
                 }
-                if (!w_ok) continue;
             }
-            if (pending_equal_unordered(cnd, pend)) return cand_nid;
+            if (same) return cand_nid;
         }
         return -1;
     }
@@ -1779,7 +1741,7 @@ struct MbrStore {
 
         uint64_t shash = 0ULL;
         if (intern) {
-            shash = hash_node_support(branches, pend);
+            shash = hash_node_exact(branches, pend);
             const int64_t existing = find_interned_node(shash, branches, pend);
             if (existing >= 0) {
                 return existing;
@@ -1867,7 +1829,7 @@ struct MbrStore {
         new_nodes.push_back(root_nd);
 
         std::vector<MbrPending> empty_pend;
-        const uint64_t root_shash = hash_node_support(new_branch_pool, empty_pend);
+        const uint64_t root_shash = hash_node_exact(new_branch_pool, empty_pend);
         decltype(node_intern_head) new_node_intern_head;
         new_node_intern_head.emplace(root_shash, 0);
         std::vector<int64_t> new_node_intern_next;

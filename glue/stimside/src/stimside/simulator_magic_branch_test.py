@@ -4118,6 +4118,215 @@ def test_r4_mid_sampling_switch_handover_budget_and_unbudgeted_term_unchanged(
     assert np.array_equal(rec_man, rec_t)
 
 
+# ---------------------------------------------------------------------------
+# Post-Audit Fix Round Tests (R5 — D6 Bit-for-Bit State Merging)
+# ---------------------------------------------------------------------------
+
+
+def test_r5_d6_global_phase_does_not_merge() -> None:
+    """R5 (D6): states differing only by a global phase must NOT merge (single-branch and multi-branch)."""
+    fx = np.zeros((1, 1), dtype=np.uint64)
+    fz = np.zeros((1, 1), dtype=np.uint64)
+    pk = np.ones(1, dtype=np.int16)
+    xz0 = np.array([[0]], dtype=np.uint64)
+    zz0 = np.array([[1]], dtype=np.uint64)
+    xx0 = np.array([[1]], dtype=np.uint64)
+    z00 = np.zeros((1, 1), dtype=np.uint64)
+    xy0 = np.array([[1]], dtype=np.uint64)
+    zy0 = np.array([[1]], dtype=np.uint64)
+    xz1 = np.array([[0]], dtype=np.uint64)
+    zz1 = np.array([[2]], dtype=np.uint64)
+    fm1 = np.array([1], dtype=np.uint32)
+
+    with bk.BranchStore(2) as st:
+        # 1. Single-branch global phase omega^1 on |00> with empty pending:
+        #    -Z0 (e=1, kappa=2) sets w=omega^1 and queues (+Z0, e=7); +Z0 (e=1, kappa=0) cancels pending to empty.
+        nd = np.array([0], dtype=np.int64)
+        st.batch_step_rotations(
+            1, bk.MBR_KIND_T, xz0, zz0, xz0, zz0, np.array([2], np.uint8), np.array([1], np.uint8), fm1, fx, fz, nd, pk
+        )
+        n_before = st.node_count
+        st.batch_step_rotations(
+            2, bk.MBR_KIND_T, xz0, zz0, xz0, zz0, np.array([0], np.uint8), np.array([1], np.uint8), fm1, fx, fz, nd, pk
+        )
+        n_ph = int(nd[0])
+        assert n_ph != 0, "global-phase omega^1 state must not merge onto root node 0"
+        assert st.node_count == n_before + 1
+        assert st.node_info(n_ph)[:2] == (1, 0)
+        w_ph = st.node_branches(n_ph)[0][0]
+        assert w_ph == pytest.approx(complex(math.sqrt(0.5), math.sqrt(0.5)), abs=1e-15)
+
+        # 2. Multi-branch global phase -1 on a 2-branch node (T(X0) -> T(Y0)):
+        #    Applying -Z1 (e=4, kappa=2) then +Z1 (e=4, kappa=0) negates both weights and cancels Z1.
+        nd_a = np.array([0], dtype=np.int64)
+        st.batch_step_rotations(
+            10, bk.MBR_KIND_T, xx0, z00, xx0, z00, np.array([0], np.uint8), np.array([1], np.uint8), fm1, fx, fz, nd_a, pk
+        )
+        st.batch_step_rotations(
+            11, bk.MBR_KIND_T, xy0, zy0, xy0, zy0, np.array([1], np.uint8), np.array([1], np.uint8), fm1, fx, fz, nd_a, pk
+        )
+        nid_a = int(nd_a[0])
+        assert st.node_info(nid_a)[:2] == (2, 1)
+
+        nd_c = np.array([nid_a], dtype=np.int64)
+        st.batch_step_rotations(
+            12, bk.MBR_KIND_T, xz1, zz1, xz1, zz1, np.array([2], np.uint8), np.array([4], np.uint8), fm1, fx, fz, nd_c, pk
+        )
+        st.batch_step_rotations(
+            13, bk.MBR_KIND_T, xz1, zz1, xz1, zz1, np.array([0], np.uint8), np.array([4], np.uint8), fm1, fx, fz, nd_c, pk
+        )
+        nid_c = int(nd_c[0])
+        assert nid_c != nid_a, "multi-branch state with negated weights must not merge"
+        assert st.node_info(nid_c)[:2] == (2, 1)
+
+
+def test_r5_d6_pending_turn_order_does_not_merge() -> None:
+    """R5 (D6): nodes with the same commuting pending turns in different order must NOT merge."""
+    fx = np.zeros((1, 1), dtype=np.uint64)
+    fz = np.zeros((1, 1), dtype=np.uint64)
+    pk = np.ones(1, dtype=np.int16)
+    xx0 = np.array([[1]], dtype=np.uint64)
+    xx1 = np.array([[2]], dtype=np.uint64)
+    z00 = np.zeros((1, 1), dtype=np.uint64)
+    k0 = np.array([0], dtype=np.uint8)
+    e1 = np.array([1], dtype=np.uint8)
+    fm1 = np.array([1], dtype=np.uint32)
+
+    with bk.BranchStore(2) as st:
+        # Path A: T(X0) then T(X1) -> pending [X0, X1]
+        nd_a = np.array([0], dtype=np.int64)
+        st.batch_step_rotations(1, bk.MBR_KIND_T, xx0, z00, xx0, z00, k0, e1, fm1, fx, fz, nd_a, pk)
+        st.batch_step_rotations(2, bk.MBR_KIND_T, xx1, z00, xx1, z00, k0, e1, fm1, fx, fz, nd_a, pk)
+
+        # Path B: T(X1) then T(X0) -> pending [X1, X0]
+        nd_b = np.array([0], dtype=np.int64)
+        st.batch_step_rotations(3, bk.MBR_KIND_T, xx1, z00, xx1, z00, k0, e1, fm1, fx, fz, nd_b, pk)
+        st.batch_step_rotations(4, bk.MBR_KIND_T, xx0, z00, xx0, z00, k0, e1, fm1, fx, fz, nd_b, pk)
+
+        assert int(nd_a[0]) != int(nd_b[0]), "differently ordered pending turns must not merge"
+        assert st.node_info(int(nd_a[0]))[:2] == (1, 2)
+        assert st.node_info(int(nd_b[0]))[:2] == (1, 2)
+
+
+def test_r5_d6_signed_zero_does_not_merge_and_bit_identical_merges() -> None:
+    """R5 (D6): (+1.0, -0.0) must NOT merge onto (+1.0, +0.0); exact bit-identical states DO merge."""
+    fx = np.zeros((1, 1), dtype=np.uint64)
+    fz = np.zeros((1, 1), dtype=np.uint64)
+    pk = np.ones(1, dtype=np.int16)
+    xz0 = np.array([[0]], dtype=np.uint64)
+    zz0 = np.array([[1]], dtype=np.uint64)
+    xx0 = np.array([[1]], dtype=np.uint64)
+    z00 = np.zeros((1, 1), dtype=np.uint64)
+    xy0 = np.array([[1]], dtype=np.uint64)
+    zy0 = np.array([[1]], dtype=np.uint64)
+    fm1 = np.array([1], dtype=np.uint32)
+
+    with bk.BranchStore(2) as st:
+        w_root = st.node_branches(0)[0][0]
+        assert w_root == 1.0 and math.copysign(1.0, w_root.imag) == 1.0
+
+        # 1. Signed zero: applying (-Z0, e=4) twice yields cmul((-1,+0), (-1,+0)) = (+1.0, -0.0)
+        #    with empty pending (4+4)&7 == 0. Byte-exact memcmp must keep it distinct from root node 0!
+        nd_sz = np.array([0], dtype=np.int64)
+        st.batch_step_rotations(
+            1, bk.MBR_KIND_T, xz0, zz0, xz0, zz0, np.array([2], np.uint8), np.array([4], np.uint8), fm1, fx, fz, nd_sz, pk
+        )
+        n_before = st.node_count
+        st.batch_step_rotations(
+            2, bk.MBR_KIND_T, xz0, zz0, xz0, zz0, np.array([2], np.uint8), np.array([4], np.uint8), fm1, fx, fz, nd_sz, pk
+        )
+        nid_sz = int(nd_sz[0])
+        assert nid_sz != 0, "weight (+1.0, -0.0) must not merge onto root node 0 with (+1.0, +0.0)"
+        assert st.node_count == n_before + 1
+        assert st.node_info(nid_sz)[:2] == (1, 0)
+        w_sz = st.node_branches(nid_sz)[0][0]
+        assert w_sz == 1.0
+        assert math.copysign(1.0, w_sz.real) == 1.0
+        assert math.copysign(1.0, w_sz.imag) == -1.0
+
+    # 2. Bit-identical single-branch merge: T(X0) then T_DAG(X0) returns to root node 0 (node_count == 2).
+    with bk.BranchStore(2) as st:
+        nd = np.array([0], dtype=np.int64)
+        st.batch_step_rotations(
+            1, bk.MBR_KIND_T, xx0, z00, xx0, z00, np.array([0], np.uint8), np.array([1], np.uint8), fm1, fx, fz, nd, pk
+        )
+        st.batch_step_rotations(
+            2, bk.MBR_KIND_T, xx0, z00, xx0, z00, np.array([0], np.uint8), np.array([7], np.uint8), fm1, fx, fz, nd, pk
+        )
+        assert int(nd[0]) == 0 and st.node_count == 2
+
+        # 3. Bit-identical multi-branch merge: two distinct event-ID paths producing identical 2-branch node merge.
+        nd_a = np.array([0], dtype=np.int64)
+        st.batch_step_rotations(
+            10, bk.MBR_KIND_T, xx0, z00, xx0, z00, np.array([0], np.uint8), np.array([1], np.uint8), fm1, fx, fz, nd_a, pk
+        )
+        st.batch_step_rotations(
+            11, bk.MBR_KIND_T, xy0, zy0, xy0, zy0, np.array([1], np.uint8), np.array([1], np.uint8), fm1, fx, fz, nd_a, pk
+        )
+        nodes_after_a = st.node_count
+
+        nd_b = np.array([0], dtype=np.int64)
+        st.batch_step_rotations(
+            20, bk.MBR_KIND_T, xx0, z00, xx0, z00, np.array([0], np.uint8), np.array([1], np.uint8), fm1, fx, fz, nd_b, pk
+        )
+        st.batch_step_rotations(
+            21, bk.MBR_KIND_T, xy0, zy0, xy0, zy0, np.array([1], np.uint8), np.array([1], np.uint8), fm1, fx, fz, nd_b, pk
+        )
+        assert int(nd_b[0]) == int(nd_a[0]) and st.node_count == nodes_after_a
+
+
+def test_r5_d6_store_history_determinism(monkeypatch: pytest.MonkeyPatch) -> None:
+    """R5 (D6): warm, cold (cap 0), and tiny (cap 50) stores yield bit-identical records on noisy & leaky circuits."""
+    circ_noisy = stim.Circuit("""
+        R 0 1 2 3 4 5
+        H 0 1 2 3 4 5
+        DEPOLARIZE1(0.05) 0 1 2 3 4 5
+        I[T] 0 2 4
+        CX 0 1 2 3 4 5
+        DEPOLARIZE2(0.05) 0 1 2 3 4 5
+        I[CCZ] 0 2 4
+        H 0 1 2 3 4 5
+        I[T_DAG] 1 3 5
+        CX 1 2 3 4
+        M(0.02) 0 1 2 3 4 5
+    """)
+    circ_leaky = stim.Circuit("""
+        R 0 1 2 3 4
+        H 0 1 2 3 4
+        I[LEAKAGE_TRANSITION_1: (0.12, U-->2)] 0 1 2 3 4
+        DEPOLARIZE1(0.05) 0 1 2 3 4
+        I[CCZ] 0 1 2
+        CX 2 3 3 4
+        I[T] 3 4
+        H 0 1 2 3 4
+        M[LEAKAGE_PROJECTION_Z: (0.9, 2)] 0 1 2 3 4
+    """)
+
+    for label, circ, make_oh in (
+        ("noisy_6q", circ_noisy, lambda: None),
+        ("leaky_fast_false", circ_leaky, lambda: LeakageUint8Magic(fast_leakage=False)),
+        ("leaky_fast_true", circ_leaky, lambda: LeakageUint8Magic(fast_leakage=True)),
+    ):
+        outs: dict[int, np.ndarray] = {}
+        for cap in (3_000_000, 0, 50):
+            monkeypatch.setattr(sm, "_BRANCH_STORE_MAX_NODES", cap)
+            sim = MagicsideSimulator(
+                circ, op_handler=make_oh(), batch_size=64, seed=505, _engine="branches", _probe=False
+            )
+            batches = []
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                for b in range(6):
+                    if b:
+                        sim.clear()
+                    sim.run()
+                    batches.append(sim.get_final_measurement_records().copy())
+            outs[cap] = np.concatenate(batches, axis=0)
+        assert np.array_equal(outs[3_000_000], outs[0]), f"{label}: warm vs cold mismatch"
+        assert np.array_equal(outs[3_000_000], outs[50]), f"{label}: warm vs tiny-cap mismatch"
+
+
+
 
 
 

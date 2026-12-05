@@ -451,7 +451,7 @@ print(res_fault.diagnostics.peak_terms, res_fault.diagnostics.cache_hits)
   ABI sentinel `mbr_abi_v2` verified via `branch_abi_ok()` on store creation, `-ffp-contract=off`),
   combining a lazy moving unitary-only Clifford frame, per-shot multi-word Pauli frames, sparse
   noise sampling (`NoiseBlock`), a bounded trie transition store with shared measurement Pauli keys
-  and content-based state merging, bounded split search, rank-based Clifford detection, and
+  and merging of bit-identical states, bounded split search, rank-based Clifford detection, and
   multi-branch GF(2) measurement absorption (24 test-only exports live outside wheels in
   `test_data/branch_test_api/`).
 - **Limits, probe & switch during sampling:**

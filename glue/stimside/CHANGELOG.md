@@ -77,7 +77,7 @@ All notable user-visible changes to `stimside` are documented in this file.
   acceleration on `I[CCZ]` circuits (in both engines) with warn-once leaked-`I[T]` warnings,
   sparse noise sampling, opt-in early stop (`_postselected_detectors`, `_early_stop`,
   `_get_parked_mask()`), lazy Clifford frame & cached event dispatch, shared measurement Pauli
-  keys and content-based state merging, node and byte store caps (`300_000` nodes / `512 MiB`),
+  keys and merging of bit-identical states, node and byte store caps (`300_000` nodes / `512 MiB`),
   18-key `_branch_counters()` (fixing handler Y units and adding `shots_with_fault`),
   `stimside-paper-results/2` JSONL in `benchmarks/bench_magic_suite.py`,
   `benchmarks/bench_branch_p1_p3.py`, `benchmarks/check_identical_shots.py`, and updated
