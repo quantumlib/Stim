@@ -3231,4 +3231,141 @@ def test_r1_sampler_eager_validation_and_default_term_engine_unchanged(
     assert st_fb.shots == 4 and st_fb.discards == 0
 
 
+# ---------------------------------------------------------------------------
+# Post-Audit Fix Round Tests (R2 — Switch / H2)
+# ---------------------------------------------------------------------------
+
+_R2_BASE_NO_PREFIX = (
+    "R 0 1 2 3\n"
+    "H 1 2 3\n"
+    "I[T] 1 2 3\n"
+    "CX 1 2 2 3\n"
+    "H 1 2 3\n"
+)
+_R2_BASE_WITH_PREFIX = (
+    "R 0 1 2 3\n"
+    "M(0.2) 0\n"
+    "H 1 2 3\n"
+    "I[T] 1 2 3\n"
+    "CX 1 2 2 3\n"
+    "H 1 2 3\n"
+)
+_R2_BASE_LEAKY = (
+    "R 0 1 2 3 4\n"
+    "I[LEAKAGE_TRANSITION_1: (0.5, U-->2)] 4\n"
+    "M[LEAKAGE_PROJECTION_Z: (0.9, 2)] 4\n"
+    "I[LEAKAGE_TRANSITION_1: (0.8, U-->2)] 0\n"
+    "H 1 2 3\n"
+    "I[T] 1 2 3\n"
+    "CX 1 2 2 3\n"
+    "H 1 2 3\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("case_id", "circuit_text", "fast_leakage"),
+    [
+        pytest.param("noisy_M_no_prefix", _R2_BASE_NO_PREFIX + "M(0.3) 0 1 2 3\n", None, id="noisy_M_no_prefix"),
+        pytest.param("noisy_M_with_prefix", _R2_BASE_WITH_PREFIX + "M(0.3) 0 1 2 3\n", None, id="noisy_M_with_prefix"),
+        pytest.param("noisy_MR_with_prefix", _R2_BASE_WITH_PREFIX + "MR(0.3) 0 1 2 3\n", None, id="noisy_MR_with_prefix"),
+        pytest.param("noisy_MPP_with_prefix", _R2_BASE_WITH_PREFIX + "MPP(0.3) Z0 Z1 Z2*Z3\n", None, id="noisy_MPP_with_prefix"),
+        pytest.param(
+            "leaky_M_fast_false",
+            _R2_BASE_LEAKY + "M[LEAKAGE_PROJECTION_Z: (0.9, 2)] 0 1 2 3\n",
+            False,
+            id="leaky_M_fast_false",
+        ),
+        pytest.param(
+            "leaky_M_fast_true",
+            _R2_BASE_LEAKY + "M[LEAKAGE_PROJECTION_Z: (0.9, 2)] 0 1 2 3\n",
+            True,
+            id="leaky_M_fast_true",
+        ),
+        pytest.param(
+            "leaky_M_general_path_fast_true",
+            _R2_BASE_LEAKY + "M[LEAKAGE_PROJECTION_Z: (0.9, 2)] 0 1 2 3 0\n",
+            True,
+            id="leaky_M_general_path_fast_true",
+        ),
+    ],
+)
+def test_v12_r2_switch_inside_noisy_and_leaky_multi_target_measurements(
+    case_id: str,
+    circuit_text: str,
+    fast_leakage: bool | None,
+) -> None:
+    """R2 (H2): tripping inside noisy M/MR/MPP or leaky M compares only completed pre-op columns and matches cap-free."""
+    circ = stim.Circuit(circuit_text)
+    oh_ref = None if fast_leakage is None else LeakageUint8Magic(fast_leakage=fast_leakage)
+    oh_cap = None if fast_leakage is None else LeakageUint8Magic(fast_leakage=fast_leakage)
+
+    ref = MagicsideSimulator(
+        circ,
+        op_handler=oh_ref,
+        batch_size=64,
+        seed=9,
+        max_components=4096,
+        _engine="branches",
+        _probe=False,
+    )
+    cap = MagicsideSimulator(
+        circ,
+        op_handler=oh_cap,
+        batch_size=64,
+        seed=9,
+        max_components=1,
+        _engine="branches",
+        _probe=False,
+    )
+    if fast_leakage is True:
+        assert getattr(cap._compiled_op_handler, "_fast_1q", False) is True, case_id
+
+    with warnings.catch_warnings(record=True) as wlog:
+        warnings.simplefilter("always", sm.MagicsideEngineWarning)
+        for k in range(3):
+            if k:
+                ref.clear()
+                cap.clear()
+            ref.run()
+            cap.run()
+            assert np.array_equal(
+                cap.get_final_measurement_records(),
+                ref.get_final_measurement_records(),
+            ), f"{case_id}: batch {k} differed from cap-free run"
+            cnt = cap._branch_counters()
+            assert cnt["switched_batches"] == k + 1, case_id
+            assert cnt["engine_used"] == "branches", case_id
+        eng_warns = [w for w in wlog if issubclass(w.category, sm.MagicsideEngineWarning)]
+        assert len(eng_warns) == 1, f"{case_id}: expected 1 warning, got {len(eng_warns)}"
+
+
+def test_v13_r2_prefix_check_still_catches_tampered_completed_column_before_noisy_trip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 + V13: completed pre-op columns remain verified when a later noisy multi-target M trips."""
+    circ = stim.Circuit(_R2_BASE_WITH_PREFIX + "M(0.3) 0 1 2 3\n")
+    sim = MagicsideSimulator(
+        circ, batch_size=64, seed=9, max_components=1, _engine="branches", _probe=False
+    )
+    orig_proj = sm.MagicsideSimulator._project_substep_batch
+
+    def _broken_proj(
+        self_s: MagicsideSimulator, rec: Any, *, negate_cmp: bool = False
+    ) -> np.ndarray:
+        out = orig_proj(self_s, rec, negate_cmp=negate_cmp)
+        if self_s._branch_fallback_batch_active and len(self_s._measurement_columns) == 0:
+            return ~out
+        return out
+
+    monkeypatch.setattr(sm.MagicsideSimulator, "_project_substep_batch", _broken_proj)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", sm.MagicsideEngineWarning)
+        with pytest.raises(RuntimeError, match="Lockstep prefix mismatch.*measurement column 0"):
+            sim.run()
+    assert sim._finished_running_circuit is False
+    with pytest.raises(RuntimeError):
+        sim.get_final_measurement_records()
+
+
+
 

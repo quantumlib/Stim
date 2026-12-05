@@ -741,6 +741,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         self._m2d_skip_conv: Any = None
         self._m2d_stim_conv: Any = None
         self._measurement_columns: list[NDArray[np.bool_]] = []
+        self._cols_at_op_start: int = 0
         self._unleaked_to_leaked_events: list[list[int]] = []
         self._leakage_events: list[list[LeakageEvent]] = []
         self._branch_store_token: _StoreOwnerToken | None = None
@@ -984,6 +985,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         if want_branch:
             self._check_branch_guards()
         self._measurement_columns.clear()
+        self._cols_at_op_start = 0
         self._cached_m2d: tuple[NDArray[np.bool_], NDArray[np.bool_]] | None = None
         self.qubit_coords: dict[int, list[float]] = {}
         self.qubit_tags: dict[int, str] = {}
@@ -1321,6 +1323,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         ps._live_exps = []
         ps._pending_magic = []
         ps._measurement_columns = []
+        ps._cols_at_op_start = 0
         ps._cached_m2d = None
         ps.qubit_coords = {}
         ps.qubit_tags = {}
@@ -1361,6 +1364,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
     def _reset_probe_batch_state(self, *, restore_trace: bool) -> None:
         assert self._branch_store is not None
         self._measurement_columns.clear()
+        self._cols_at_op_start = 0
         self._cached_m2d = None
         self.qubit_coords = {}
         self.qubit_tags = {}
@@ -1431,6 +1435,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                             runner._live_ref_tab = ReferenceCHPTableau(self._eff_nq)
                             runner._live_frame_events = []
                             runner._measurement_columns = []
+                            runner._cols_at_op_start = 0
                             runner._corr_occurred.fill(False)
                             runner._circuit_time = 0
                             runner._current_op = None
@@ -1541,7 +1546,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         saved_rng_state: Any,
     ) -> None:
         """Section 3.3: replay a tripped branch-mode batch on the term engine in lockstep mode."""
-        prefix_cols = [col.copy() for col in self._measurement_columns]
+        prefix_cols = [col.copy() for col in self._measurement_columns[: self._cols_at_op_start]]
         mc_cap = self._effective_branch_max_components()
         last_b = 0
         if self._branch_store is not None:
@@ -2473,6 +2478,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
 
     def _do_instruction(self, op: stim.CircuitInstruction) -> None:
         self._current_op = op
+        self._cols_at_op_start = len(self._measurement_columns)
         t, n = self._circuit_time, len(self._unrolled_ops)
         if (t < n or (t == 0 and n == 0)) and t in self._prog_faults:
             for slot_idx, ch in self._prog_faults[t]:
@@ -2494,6 +2500,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             self._on_detector_instruction(op)
         else:
             self._compiled_op_handler.handle_op(op=op, sss=self)
+        self._cols_at_op_start = len(self._measurement_columns)
         self._circuit_time += 1
         if t + 1 == n and n in self._prog_faults:
             for slot_idx, ch in self._prog_faults[n]:
