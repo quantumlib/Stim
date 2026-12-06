@@ -14,7 +14,8 @@ Covers:
      (256 shots + `max_nodes=50` pass) and 20 random Clifford+T+CCZ+M+CORR+loss circuits
      (`n = 3..6`, also vs dense statevector), plus env-gated authors' circuit replay.
 2. T15 Hostile Inputs, Multi-Word (130+, 193), Genuine C++ OOM, Threading, `os.fork()` & Warnings:
-   - Exhaustive 41-entrypoint hostile C ABI sweep (asserting `len(bk._SPECS) == 41`) including
+   - Exhaustive 47-symbol hostile C ABI sweep (23 production exports in `_native/branch_kernels.py`
+     + 24 test-only exports in `test_data/branch_test_api/`) including
      dirty tail bits (`x` & `z`), cache-hit validation bypass regressions on `step_rotations` and
      `step_qturns`, `max_depth > 20`, overflows, NaN/Inf, `-3` drift, `-4` budget, and Python
      wrapper `np.bool_` / `(0, 0)` parities rejection.

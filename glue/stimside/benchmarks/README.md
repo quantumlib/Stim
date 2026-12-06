@@ -7,25 +7,57 @@ collects `src` (`testpaths`), and the sdist/wheel ship `src/` only. Nothing here
 lightweight CLI/schema smoke checks in `simulator_magic_branch_counters_test.py` when run from a
 source checkout).
 
+## Reproducing every table (single-core pinned commands)
+
 ```bash
 cd Stim/glue/stimside
 export PYTHONDONTWRITEBYTECODE=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
 
-PYTHONPATH=src taskset -c 0 python -B benchmarks/bench_magic_suite.py --reps 3 --jsonl /tmp/suite.jsonl
+# Table 1 (Targets 1-2, P1-P3, early-stop sweep) + Table 3 (B=64..16384 fresh-start sweep):
 PYTHONPATH=src taskset -c 0 python -B benchmarks/bench_branch_p1_p3.py --mode all --rounds 3 \
     --w2m-p1e3 /path/to/w2m_p1e3.stim --w2m-loss1e3 /path/to/w2m_loss1e3.stim --jsonl /tmp/p1_p3_sweep.jsonl
+
+# Table 1 P3 memory row (491,520 and 1,024,000 shots on w2m_loss1e3, fast_leakage=True):
+PYTHONPATH=src taskset -c 0 python -B benchmarks/bench_branch_p1_p3.py --mode p3mem --rounds 3 \
+    --w2m-loss1e3 /path/to/w2m_loss1e3.stim --jsonl /tmp/p3mem.jsonl
+
+# Table 2 (warm-window best-of-3 reps at B=64):
+PYTHONPATH=src taskset -c 0 python -B benchmarks/bench_magic_suite.py --reps 3 --jsonl /tmp/suite.jsonl
+
+# Table 4 (all 6 identical-shots verification commands: 256,128 shots / 3,671,296 bits):
 PYTHONPATH=src taskset -c 0 python -B benchmarks/check_identical_shots.py --builtin
 PYTHONPATH=src taskset -c 0 python -B benchmarks/check_identical_shots.py \
     --circuit /path/to/w2m_p1e3.stim --shots 102400 --batch-size 4096 --seed 101
+PYTHONPATH=src taskset -c 0 python -B benchmarks/check_identical_shots.py \
+    --circuit /path/to/w2m_p1e3.stim --shots 16384 --batch-size 4096 --seed 102 --early-stop
+PYTHONPATH=src taskset -c 0 python -B benchmarks/check_identical_shots.py \
+    --circuit /path/to/w2m_loss1e3.stim --shots 102400 --batch-size 4096 --seed 201 --fast-leakage
+PYTHONPATH=src taskset -c 0 python -B benchmarks/check_identical_shots.py \
+    --circuit /path/to/w2m_loss1e3.stim --shots 16384 --batch-size 4096 --seed 202
+PYTHONPATH=src taskset -c 0 python -B benchmarks/check_identical_shots.py \
+    --circuit /path/to/w2m_loss1e3.stim --shots 16384 --batch-size 4096 --seed 203 --fast-leakage --early-stop
+
+# Statistical & throughput cross-check on any external .stim circuit:
 PYTHONPATH=src taskset -c 0 python -B benchmarks/compare_magic_engines.py \
     --circuit /path/to/w2m_p1e3.stim --shots 102400 --batch-size 4096 --seed 101 --check
+
+# Branch-engine deliberate-error mutation check (3 mutants: split, absorb, skipsign):
+python -B tools/branch_mutants/run_branch_mutants.py
 ```
+
+**Reproducing the `e41c542` baseline comparisons:** export `e41c542` into a temporary directory
+via `git archive e41c542 glue/stimside | tar -x -C /tmp/stimside_e41c542`, then from
+`/tmp/stimside_e41c542/glue/stimside` run `PYTHONPATH=src taskset -c 0 python -B benchmarks/bench_magic_suite.py --reps 3`
+for the default-engine regression check, and 3 rounds of 250 batches (`B=4096`, seeds `102..104`,
+`_engine="branches"`) on `w2m_p1e3.stim` (P1) and 50 batches (`B=4096`, seeds `302..304`, default
+`LeakageUint8Magic()`, `_engine="branches"`) on `w2m_loss1e3.stim` (P3).
 
 ### Scripts & Suites
 
 - **`bench_magic_suite.py`**: Runs three synthetic suites built in `_circuits.py` at batch size `B=64`,
-  `seed=1`, one warm-up batch, then best of `--reps` (default 3) of `clear(); run(); get_detector_flips()`
-  (numbers are warm-window shots/s):
+  `seed=1`, one warm-up batch, then **best of `--reps` (default 3) in a single process** of
+  `clear(); run(); get_detector_flips()` (stdout prints warm-window `steady_shots_per_s`; `--jsonl`
+  writes both end-to-end `shots_per_s` and warm-window `steady_shots_per_s`):
   - `sc`: leaky rotated surface code `d=3, 5` (`Coset`, `Magic` term engine, and `branch` engine).
   - `xmem`: X-memory `d=3`, 3 rounds, `+ k = 0, 2, 4, 6` T gates (`live` = default term engine,
     `compiled` = `fault_mode="SELECTOR"`, `query` = `backend="QUERY"`, and `branch` =
@@ -42,15 +74,17 @@ PYTHONPATH=src taskset -c 0 python -B benchmarks/compare_magic_engines.py \
     `peak_branches`, `faults_by_type`, `shots_with_fault`, and `branch_counters`). Note that
     `run.rss_mb` in `--jsonl` is process-wide `ru_maxrss` across entries; use fresh subprocesses
     (as in `bench_branch_p1_p3.py` below) for isolated memory measurements.
-- **`bench_branch_p1_p3.py`**: Fresh-subprocess, interleaved-round harness reproducing P1–P3,
-  Targets 1–2 (disjoint CCZ `k=5..10` and random T `n=10, 12`), the W2m early-stop sweep
-  (`p = 3e-4` to `1e-2`), and the `B = 64..16384` batch sweep across `xmem`, leaky `sc`, `rand`,
-  and external W2m circuits (supplied via `--w2m-p1e3` / `--w2m-loss1e3` or `STIMSIDE_W2M_P1E3` /
-  `STIMSIDE_W2M_LOSS1E3`). Writes `stimside-paper-results/2` JSONL.
+- **`bench_branch_p1_p3.py`**: Fresh-subprocess, interleaved-round harness reproducing P1–P3
+  (`--mode p1-p3`), P3 491k/1M memory check (`--mode p3mem`), Targets 1–2 (`--mode targets`), the
+  W2m early-stop sweep (`p = 3e-4` to `1e-2`), and the `B = 64..16384` fresh-start batch sweep
+  (`--mode sweep`) across `xmem`, leaky `sc`, `rand`, and external W2m circuits (supplied via
+  `--w2m-p1e3` / `--w2m-loss1e3` or `STIMSIDE_W2M_P1E3` / `STIMSIDE_W2M_LOSS1E3`). Writes
+  `stimside-paper-results/2` JSONL.
 - **`check_identical_shots.py`**: Verifies bit-for-bit identical measurement records between
   `_engine="branches"` and `_engine="terms", _lockstep=True` with identical seeds, reporting exact
-  `shots_agreed / shots_total` and `bits_agreed / bits_total` on built-in circuits (`--builtin`)
-  and external `.stim` circuits (`--circuit`, `--fast-leakage`, `--early-stop`).
+  `shots_agreed / shots_total`, `bits_agreed / bits_total`, and `switched_batches` on built-in
+  circuits (`--builtin`) and external `.stim` circuits (`--circuit`, `--fast-leakage`,
+  `--early-stop`).
 - **`compare_magic_engines.py`**: Statistical and throughput comparison of `_engine="terms"` vs
   `_engine="branches"` on any external `.stim` circuit (`--circuit <path>`) on acceptance rate
   (`|z| < 3.0`), first-detection histogram (chi-square `p > 0.01`), throughput, and counters.
@@ -65,97 +99,146 @@ PYTHONPATH=src taskset -c 0 python -B benchmarks/compare_magic_engines.py \
   fresh subprocesses across at least 3 rounds and reporting medians.
 - Throughput is a performance reference only: no unit test asserts on it.
 
-## Stabilizer-branch engine benchmarks (IP10)
+## Stabilizer-branch engine benchmarks (post-audit fix round, commit `0fb88e9`)
 
 ### Environment & Protocol
 
+- **Measured commit**: `0fb88e9` (includes R9 lean leakage paths `7c5c438`, Flipside skip-gate
+  `8eed90c`, and post-audit fixes R1–R6 including D6 bit-for-bit state merging; `src/stimside`
+  production code is unchanged in R7). Baseline comparisons below use clean exports of `e41c542`.
 - **Hardware**: `AMD EPYC 7B13` (`x86_64`, 64 logical CPUs / 32 physical cores, 1 socket, `128 MiB` L3 cache, `117.9 GiB` RAM)
 - **OS & Compiler**: `Linux-7.1.6-1rodete1-amd64-x86_64-with-glibc2.43`, `g++ (Debian 15.2.0-17) 15.2.0`
 - **Software**: `Python 3.13.18`, `numpy 2.4.4`, `stim 1.16.dev1776288508`, `stimside 0.1.0`
-- **Pinning & Isolation**: `taskset -c 0`, single-threaded BLAS/OMP, fresh subprocess per engine and
-  round, 3 interleaved rounds, `cpu/wall = 0.999–1.000` on every P1–P3 run. 1-min loadavg:
-  `1.09–10.97` during `bench_branch_p1_p3.py --mode all` (settling to `1.93` at completion) and
-  `1.3–1.8` during the `e41c542` comparison and `bench_magic_suite.py` rounds.
+- **Pinning & Isolation**: `taskset -c 0`, single-threaded BLAS/OMP, pre-built native libraries in
+  clean `git archive` exports outside the working checkout. Fresh subprocess per engine and round
+  (3 interleaved rounds) in `bench_branch_p1_p3.py`, with `cpu/wall = 0.9993–0.9996` on every
+  P1–P3 / P3mem run. Recorded 1-min loadavg:
+  - `bench_magic_suite.py` (`0fb88e9` and `e41c542`): `0.62–1.04`
+  - `bench_branch_p1_p3.py --mode all` + `--mode p3mem`: `0.73–7.44` (`0.73` at start, `1.48` after
+    `--mode all`, `1.29` after `--mode p3mem`)
+  - `e41c542` P1/P3 baseline (3 rounds): `0.40–1.92`
 - **External W2m Circuits** (kept outside `Stim`; magic stage of fault-distance-3 cultivation,
   20 qubits, 14 measurements, 14 detectors, derived from `github.com/kaavyas99/MSC_foldedH`,
   arXiv:2509.05212):
   - `w2m_p1e3.stim` (Pauli `1e-3`, no loss): SHA-256 `fc50ef7d83c19dec56408f049f952bdc173474891bb79d02830e2fa57af48c72`
   - `w2m_loss1e3.stim` (Pauli `1e-3` + atom loss `1e-3`): SHA-256 `afcd206edf9fcaa383d03c9ec209e43e4ca21c16241077b7e590bc89e2bb550d`
 
-### Table 1 — P1–P3, Targets 1–2, & Early-Stop Summary (`taskset -c 0`, 3 interleaved rounds)
+### Table 1 — P1–P3, Targets 1–2, & Early-Stop Summary (`0fb88e9`, `taskset -c 0`, 3 interleaved rounds)
+
+*(Every throughput is end-to-end from a fresh start including construction, probe, and batch 0.
+Early-stop speedups compare `branches` **with early stop** against `terms` **without early stop**;
+early stop in the term engine was not benchmarked. Same-machine re-measured `e41c542` 3-round
+baselines on core 0: P1 = `69,901.1` sps [`69,287.0–70,688.8`], P3 = `20,032.9` sps
+[`19,859.9–20,104.5`]; improvement-plan target baselines: P1 = `65,600` sps, P3 = `18,100` sps.
+Note: an earlier IP10 README quoted `2.77×` for `187,349 / 70,500`; the exact quotient was
+`2.66×`.)*
 
 | Benchmark | Workload & Config | `terms` Median (min–max) | `branches` Median (min–max) | Speedup / Peak / RSS |
 |---|---|---|---|---|
-| **P1 (warm, full)** | `w2m_p1e3`, `B=4096`, `1,024,000` shots from fresh start, early stop off | `9,543.2` sps (`9,517.3–9,684.5`) | **`187,349.0`** sps (`184,319.5–188,768.4`) | **19.63×** vs terms (**2.77×** vs `e41c542` `70.5k`), `VmHWM` `152.1 MiB` |
-| **P1 (warm, early stop)** | Same, `_postselected_detectors` on all 14 detectors | `9,543.2` sps (full) | **`218,667.3`** sps (`214,914.3–219,316.0`) | **22.91×** vs terms, `VmHWM` `97.0 MiB` |
-| **P2 (cold store)** | `w2m_p1e3`, `B=4096`, `49,152` shots, `_BRANCH_STORE_MAX_NODES=0` | `9,585.5` sps (`9,142.9–9,711.2`) | **`52,307.8`** sps (`51,561.1–52,627.0`) | **5.46×** vs terms, `VmHWM` `72.0 MiB` |
-| **P3 (loss, default)** | `w2m_loss1e3`, `B=4096`, `204,800` shots, default `LeakageUint8Magic()` | `5,496.2` sps (`fast_leakage=True`) | **`32,945.0`** sps (`32,185.8–33,598.3`) | **5.99×** vs terms (**1.70×** vs `e41c542`), peak `128`, `VmHWM` `290.9 MiB` |
-| **P3 (loss, `fast_leakage`)** | Same, `LeakageUint8Magic(fast_leakage=True)` | `5,496.2` sps (`5,465.7–5,512.3`) | **`39,404.1`** sps (`39,085.0–39,706.6`) | **7.17×** vs terms (**2.04×** vs `e41c542`), **peak `8`**, `VmHWM` `238.4 MiB` |
-| **P3 (loss, `fast_leakage` + early stop)** | Same, `fast_leakage=True` + early stop | `5,496.2` sps (full) | **`55,050.0`** sps (`54,302.3–55,346.9`) | **10.02×** vs terms, **peak `8`**, `34,658` states, `VmHWM` `110.8 MiB` |
-| **P3 memory (491k / 1M shots)** | `w2m_loss1e3`, `fast_leakage=True`, `B=4096`, default cap `256` | — | `43,874.9` sps (`491k`) / `44,254.0` sps (`1,024k`) | **peak `8`**, `0` switched batches, `VmHWM` **`374.4 MiB`** (`491k`) / **`468.3 MiB`** (`1M`) |
-| **Target 1 (disjoint CCZ)** | `k = 5, 6, 7, 8, 9, 10` disjoint `I[CCZ]` + `MX 0` | — | `0.025, 0.058, 0.120, 0.225, 0.432, 0.981` s | peaks `32..1,024` (all `< 1.0 s`) |
-| **Target 2 (random T, default)** | `random_t_cx(10)` and `(12)`, default `max_components=256`, probe on | — | `0.110 s` (`69.4 MiB`) / `0.466 s` (`126.1 MiB`) | probe trips cleanly, completes via `terms` |
+| **P1 (warm, full)** | `w2m_p1e3`, `B=4096`, `1,024,000` shots (250 batches), early stop off | `10,149.9` sps (`10,087.0–10,309.6`) | **`194,027.9`** sps (`190,980.0–196,283.3`) | **19.12×** vs terms (**2.78×** vs `e41c542` `69.9k`; **2.96×** vs plan `65.6k`), `72,633` states, `VmHWM` `154.5 MiB` |
+| **P1 (warm, early stop)** | Same, `_postselected_detectors` on all 14 detectors | `10,149.9` sps (no early stop) | **`225,766.4`** sps (`220,151.7–226,842.9`) | **22.24×** vs terms (no early stop), `28,645` states, `VmHWM` `97.7 MiB` |
+| **P2 (cold store)** | `w2m_p1e3`, `B=4096`, `49,152` shots (12 batches), `_BRANCH_STORE_MAX_NODES=0` | `9,919.6` sps (`9,730.9–10,096.9`) | **`52,024.3`** sps (`51,769.7–52,911.8`) | **5.24×** vs terms, `11` clears, `VmHWM` `72.3 MiB` |
+| **P3 (loss, default)** | `w2m_loss1e3`, `B=4096`, `204,800` shots (50 batches), default `LeakageUint8Magic()` | `6,068.6` sps (`fast_leakage=True`) | **`37,025.6`** sps (`36,024.3–37,191.1`) | **6.10×** vs terms (**1.85×** vs `e41c542` `20.0k`; **2.05×** vs plan `18.1k`), peak `128`, `156,713` states, `VmHWM` `299.9 MiB` |
+| **P3 (loss, `fast_leakage`)** | Same, `LeakageUint8Magic(fast_leakage=True)` | `6,068.6` sps (`6,040.4–6,177.6`) | **`43,756.7`** sps (`43,624.1–44,390.8`) | **7.21×** vs terms (**2.18×** vs `e41c542` `20.0k`; **2.42×** vs plan `18.1k`), **peak `8`**, `141,166` states, `VmHWM` `250.5 MiB` |
+| **P3 (loss, `fast_leakage` + early stop)** | Same, `fast_leakage=True` + early stop | `6,068.6` sps (no early stop) | **`72,503.2`** sps (`70,756.1–72,726.6`) | **11.95×** vs terms (no early stop; **3.62×** vs `e41c542` `20.0k`), **peak `8`**, `36,092` states, `VmHWM` `111.2 MiB` |
+| **P3 memory (`--mode p3mem`)** | `w2m_loss1e3`, `fast_leakage=True`, `B=4096`, default cap `256`, `491,520` / `1,024,000` shots | — | `49,987.6` sps (`491k`) / `49,687.4` sps (`1M`) | **peak `8`**, `0` switched, `262,229` states (`0` clears) / `239,619` states (`1` clear), `VmHWM` **`405.7 MiB`** (`491k`) / **`449.2 MiB`** (`1M`) |
+| **Target 1 (disjoint CCZ)** | `k = 5, 6, 7, 8, 9, 10` disjoint `I[CCZ]` + `MX 0` (`B=64`, `max_components=2048`, `_probe=False`) | — | `0.025, 0.058, 0.122, 0.230, 0.432, 0.983` s | peaks `32..1,024` (all `< 1.0 s`) |
+| **Target 2 (random T, default)** | `random_t_cx(10)` and `(12)`, default `max_components=256`, probe on (`B=64`) | — | `0.107 s` (`70.3 MiB`) / `0.471 s` (`125.9 MiB`) | probe trips cleanly, completes via `terms` |
 
-**Early-stop sweep on `w2m_p1e3` (`B=4096`, `204,800` shots, 3 interleaved rounds, `taskset -c 0`):**
+**Early-stop sweep on `w2m_p1e3` (`0fb88e9`, `B=4096`, `204,800` shots / 50 batches, 3 interleaved rounds, `taskset -c 0`):**
 
 | Pauli `p` | Full states (`clears`) | Early-stop states (`clears`) | State ratio | Full `ms/batch` | Early-stop `ms/batch` | Speedup |
 |---|---:|---:|---:|---:|---:|---:|
-| `3e-4` | `8,212` (`0`) | `3,538` (`0`) | `43.1%` | `18.11` | `15.95` | `1.14×` |
-| `1e-3` | `30,690` (`0`) | `11,148` (`0`) | `36.3%` | `27.69` | `20.04` | `1.38×` |
-| `3e-3` | `107,362` (`0`) | `34,581` (`0`) | `32.2%` | `58.57` | `27.75` | `2.11×` |
-| `1e-2` | `221,358` (`2`) | `91,167` (`0`) | `41.2%` | `330.92` | `47.52` | **`6.96×`** |
+| `3e-4` | `8,355` (`0`) | `3,586` (`0`) | `42.9%` | `17.68` | `16.19` | `1.09×` |
+| `1e-3` | `31,412` (`0`) | `11,299` (`0`) | `36.0%` | `26.96` | `19.68` | `1.37×` |
+| `3e-3` | `110,608` (`0`) | `35,282` (`0`) | `31.9%` | `57.98` | `26.79` | `2.16×` |
+| `1e-2` | `226,806` (`2`) | `92,804` (`0`) | `40.9%` | `320.26` | `45.27` | **`7.07×`** |
 
-*(Note: at `p=3e-4`, content-based state merging shrinks both `full`—from ~9,169 to 8,212—and `early_stop`—from ~3,659 to 3,538—deduplicating relatively more late-stage full states, which shifts the ratio slightly from 39.9% to 43.1%.)*
+**Target 10 & Target 11 assessment:** Target 11 is met (`2.16× >= 1.4×` at `3e-3`, `7.07× >= 4×`
+with `0` store clears at `1e-2`). **Target 10 (`<= 40%` stored states across `3e-4..3e-3`) is
+missed at `p=3e-4` (`42.9%`, vs `<= 40%` target)** and met at `1e-3` (`36.0%`) and `3e-3`
+(`31.9%`), because merging of bit-identical states deduplicates a higher fraction of late-stage
+states in the full run than in the shorter early-stop prefixes.
 
-### Table 2 — `bench_magic_suite.py` (`B=64`, `--reps 3`, `taskset -c 0`, 3-round medians, load `1.3–1.8`)
+### Table 2 — `bench_magic_suite.py` (`0fb88e9`, `B=64`, `--reps 3`, warm-window best-of-3 in one process, `taskset -c 0`, load `0.62–1.04`)
+
+*(Protocol differs from Table 3: `bench_magic_suite.py` runs 1 warm-up batch and reports the **best
+of 3** multi-batch reps (2–10 batches/rep) in one process (`steady_shots_per_s`), whereas Table 3 measures
+fresh-start 3-round subprocess medians including construction and cold batches. That protocol
+difference explains why `sc_d5` at `B=64` reads `0.85×` here vs `0.94×` in Table 3, and why
+`rand_n12` `branch [terms]` shows `206.6` sps after probe handoff in a warm window vs `178` sps
+from a fresh start in Table 3.)*
 
 | Suite / Workload | Coset / `live` | Magic / `compiled` | `query` | `branch` (`max_components=4096`) | Branch vs Magic/`live` | Branch `peak` / `store_nodes` |
 |---|---:|---:|---:|---:|---:|---|
-| `sc_d3` (leaky SC `d=3`) | `7,587.0` | `2,986.6` | — | **`4,316.4`** | **1.45×** | `1` / `1,506` |
-| `sc_d5` (leaky SC `d=5`) | `3,193.1` | `802.1` | — | **`697.3`** | **0.87×** | `1` / `20,584` |
-| `xmem_k0` (`d=3, k=0 T`) | `13,352.6` | `118.9` | `85.1` | **`42,672.8`** | **3.20×** | `1` / `18` |
-| `xmem_k2` (`d=3, k=2 T`) | `11,611.6` | `112.8` | `83.3` | **`41,195.8`** | **3.55×** | `2` / `40` |
-| `xmem_k4` (`d=3, k=4 T`) | `9,499.0` | `112.3` | `81.9` | **`40,445.1`** | **4.26×** | `4` / `75` |
-| `xmem_k6` (`d=3, k=6 T`) | `9,287.7` | `105.2` | `81.7` | **`39,924.5`** | **4.30×** | `8` / `191` |
-| `rand_n12` (12q, 43 T) | `190.1` | — | — | `201.8` `[terms]` | probe → `terms` | `0` (`probe_tripped=True`) / `150` |
+| `sc_d3` (leaky SC `d=3`) | `8,832.9` | `3,439.5` | — | **`5,238.8`** | **1.52×** | `1` / `2,003` |
+| `sc_d5` (leaky SC `d=5`) | `3,870.1` | `903.5` | — | **`767.4`** | **0.85×** | `1` / `25,718` |
+| `xmem_k0` (`d=3, k=0 T`) | `13,570.7` | `121.2` | `86.9` | **`43,017.5`** | **3.17×** | `1` / `18` |
+| `xmem_k2` (`d=3, k=2 T`) | `11,990.5` | `118.1` | `84.8` | **`40,739.5`** | **3.40×** | `2` / `40` |
+| `xmem_k4` (`d=3, k=4 T`) | `9,905.9` | `114.1` | `83.0` | **`40,317.6`** | **4.07×** | `4` / `75` |
+| `xmem_k6` (`d=3, k=6 T`) | `9,488.0` | `107.1` | `83.4` | **`40,124.6`** | **4.23×** | `8` / `191` |
+| `rand_n12` (12q, 43 T) | `194.1` | — | — | `206.6` `[terms]` | probe → `terms` | `0` (`probe_tripped=True`) / `150` |
+
+**Default term-engine regression check (`0fb88e9` vs `e41c542`, `bench_magic_suite.py --reps 3`, `taskset -c 0`, load `0.62–1.04`):**
+
+| Workload | `e41c542` `terms` (sps) | `0fb88e9` `terms` (sps) | Ratio (`0fb88e9 / e41c542`) |
+|---|---:|---:|---:|
+| `sc_d3` (leaky SC `d=3`) | `3,011.3` | `3,439.5` | **`1.14×`** (R9 lean leakage paths) |
+| `sc_d5` (leaky SC `d=5`) | `802.3` | `903.5` | **`1.13×`** (R9 lean leakage paths) |
+| `xmem_k0` | `12,144.9` | `13,570.7` | **`1.12×`** |
+| `xmem_k2` | `11,665.1` | `11,990.5` | **`1.03×`** |
+| `xmem_k4` | `9,694.6` | `9,905.9` | **`1.02×`** |
+| `xmem_k6` | `9,219.2` | `9,488.0` | **`1.03×`** |
+| `rand_n12` | `191.7` | `194.1` | **`1.01×`** |
 
 **Honest regime notes:**
-- With lazy Clifford frame advancement, cached event calls, and sparse noise sampling, `branch` now
-  beats `live` (`terms`) even at `B=64` on `xmem k=0..6` (**3.20×–4.30×**) and `sc_d3` (**1.45×**).
-- On **high-distance leaky Clifford circuits** (`sc_d5`, `sc_d7`), individual loss events split shots
-  onto distinct paths so store reuse drops sharply; `branch` trails `Magic` (`0.87×` on `sc_d5`,
-  `0.40×–0.70×` on `sc_d7` in Table 3) and both trail `CosetsideSimulator` (`3,193.1` sps on `sc_d5`).
-  Use `CosetsideSimulator` (or `_engine="terms"` if mixing with Magicside APIs) for high-distance
+- With lazy Clifford frame advancement, cached event calls, sparse noise sampling, and R9 lean
+  leakage paths, `branch` beats `live` (`terms`) even at `B=64` on `xmem k=0..6` (**3.17×–4.23×**
+  warm-window; **3.12×–3.91×** fresh-start) and `sc_d3` (**1.52×** warm-window; **1.48×**
+  fresh-start).
+- On **high-distance leaky Clifford circuits** (`sc_d5`, `sc_d7`), individual loss events split
+  shots onto distinct paths so store reuse drops sharply; `branch` generally trails `Magic`
+  (`0.71×–0.94×` on `sc_d5` across `B=64..16384`; `0.35×–0.66×` on `sc_d7` at `B=64, 1024, 4096`,
+  with `B=256` near parity at `1.09×` due to non-monotonic `terms` throughput under cache/load
+  effects), and both trail `CosetsideSimulator` (`3,870.1` sps on `sc_d5` at `B=64`). Use
+  `CosetsideSimulator` (or `_engine="terms"` if mixing with Magicside APIs) for high-distance
   leaky Clifford circuits.
 - On unstructured random T circuits (`rand_n10`, `rand_n12`), the probe detects branch explosion in
-  `<0.5 s` and switches cleanly to the term engine.
-- Default-engine regression check vs `e41c542` (3 interleaved rounds on core 0): `sc_d3` `1.05×`,
-  `sc_d5` `1.02×`, `xmem k=0..6` `0.99×–1.03×` (no regression).
+  `<0.5 s` and switches cleanly to the term engine, with `~1–12%` probe/handoff overhead on short
+  fresh-start batches (Table 3).
 
-### Table 3 — Batch Sweep (`B = 64, 256, 1024, 4096, 16384`, `taskset -c 0`, 3 interleaved rounds, `shots/s`)
+### Table 3 — Fresh-Start Batch Sweep (`0fb88e9`, `B = 64..16384`, `taskset -c 0`, 3 interleaved rounds, `shots/s`)
 
-*(Fresh start per subprocess; `B=256` is the `MagicsideSampler` default; `[terms]` marks probe handoff.)*
+*(Fresh subprocess per engine and round, including construction and cold first batch; `B=256` is
+the `MagicsideSampler` default; `[terms]` marks probe handoff. **Per-cell shot budgets** via
+`nb = max(2, target_shots // B)`: **`32,768` shots** for all `w2m_*` rows — i.e., `8` batches at
+`B=4096` and `2` batches at `B=16384` — **`16,384`** for `xmem_k*` and `sc_d3`, **`4,096`** for
+`sc_d5`, **`2,048`** for `sc_d7`, **`512`** for `rand_n10`, and **`256`** for `rand_n12`. Because
+the sweep runs only 8 batches from a fresh start at `B=4096` on `w2m_p1e3` and `w2m_loss1e3`, store
+warm-up occupies a much larger fraction of wall time than in Table 1's 250-batch P1 (`1,024,000`
+shots, `194,027.9` sps) and 50-batch P3 (`204,800` shots, `43,756.7` sps) runs.)*
 
-| Workload | `B=64` (`terms` / `branch`) | `B=256` (`terms` / `branch`) | `B=1024` (`terms` / `branch`) | `B=4096` (`terms` / `branch`) | `B=16384` (`terms` / `branch`) |
+| Workload (`target_shots`) | `B=64` (`terms` / `branch`) | `B=256` (`terms` / `branch`) | `B=1024` (`terms` / `branch`) | `B=4096` (`terms` / `branch`) | `B=16384` (`terms` / `branch`) |
 |---|---|---|---|---|---|
-| `xmem_k0` | `12,383` / `40,584` (**3.28×**) | `26,275` / `124,299` (**4.73×**) | `38,366` / `259,392` (**6.76×**) | `44,138` / `390,750` (**8.85×**) | `41,671` / `520,161` (**12.48×**) |
-| `xmem_k2` | `11,281` / `37,531` (**3.33×**) | `22,868` / `105,053` (**4.59×**) | `32,437` / `194,493` (**6.00×**) | `33,804` / `252,525` (**7.47×**) | `29,748` / `369,814` (**12.43×**) |
-| `xmem_k4` | `9,192` / `36,979` (**4.02×**) | `16,646` / `102,716` (**6.17×**) | `22,610` / `191,153` (**8.45×**) | `22,711` / `246,821` (**10.87×**) | `16,949` / `360,558` (**21.27×**) |
-| `xmem_k6` | `8,927` / `35,273` (**3.95×**) | `15,913` / `98,164` (**6.17×**) | `19,461` / `179,539` (**9.23×**) | `18,634` / `231,763` (**12.44×**) | `15,570` / `345,163` (**22.17×**) |
-| `sc_d3` (leaky) | `3,140` / `4,515` (**1.44×**) | `7,916` / `11,805` (**1.49×**) | `18,702` / `28,555` (**1.53×**) | `29,530` / `55,898` (**1.89×**) | `32,995` / `83,149` (**2.52×**) |
-| `sc_d5` (leaky) | `806` / `795` (`0.99×`) | `1,829` / `1,498` (`0.82×`) | `3,114` / `2,522` (`0.81×`) | `4,601` / `3,713` (`0.81×`) | `4,219` / `4,558` (`1.08×`) |
-| `sc_d7` (leaky) | `242` / `169` (`0.70×`) | `231` / `266` (`1.15×`) | `598` / `351` (`0.59×`) | `986` / `395` (`0.40×`) | — |
-| `rand_n10` | `918` / `878` `[terms]` | `864` / `795` `[terms]` | `1,109` / `1,054` `[terms]` | — | — |
-| `rand_n12` | `191` / `172` `[terms]` | `240` / `228` `[terms]` | `278` / `267` `[terms]` | — | — |
-| `w2m_p3e-4` | `1,042` / `19,141` (**18.37×**) | `3,932` / `48,915` (**12.44×**) | `8,325` / `95,604` (**11.48×**) | `11,278` / `132,403` (**11.74×**) | `12,097` / `159,351` (**13.17×**) |
-| `w2m_p1e-3` | `1,114` / `16,227` (**14.57×**) | `3,089` / `36,126` (**11.70×**) | `6,316` / `63,384` (**10.03×**) | `9,413` / `92,591` (**9.84×**) | `10,332` / `110,174` (**10.66×**) |
-| `w2m_p3e-3` | `1,014` / `10,536` (**10.39×**) | `2,088` / `19,710` (**9.44×**) | `4,537` / `30,632` (**6.75×**) | `6,084` / `41,474` (**6.82×**) | `6,596` / `44,703` (**6.78×**) |
-| `w2m_p1e-2` | `757` / `5,066` (**6.69×**) | `1,652` / `7,628` (**4.62×**) | `2,217` / `9,514` (**4.29×**) | `2,598` / `10,779` (**4.15×**) | `2,801` / `11,046` (**3.94×**) |
-| `w2m_loss1e3` (`fast`) | `762` / `3,406` (**4.47×**) | `1,613` / `8,464` (**5.25×**) | `3,301` / `17,749` (**5.38×**) | `5,473` / `30,652` (**5.60×**) | `6,443` / `39,999` (**6.21×**) |
+| `xmem_k0` (`16,384`) | `13,233` / `41,253` (**3.12×**) | `27,028` / `127,451` (**4.72×**) | `40,272` / `273,243` (**6.78×**) | `44,716` / `388,768` (**8.69×**) | `41,942` / `532,165` (**12.69×**) |
+| `xmem_k2` (`16,384`) | `11,742` / `38,295` (**3.26×**) | `23,546` / `107,237` (**4.55×**) | `33,476` / `198,805` (**5.94×**) | `37,370` / `257,704` (**6.90×**) | `32,584` / `373,544` (**11.46×**) |
+| `xmem_k4` (`16,384`) | `9,552` / `37,296` (**3.90×**) | `17,674` / `104,304` (**5.90×**) | `22,766` / `191,339` (**8.40×**) | `22,913` / `247,711` (**10.81×**) | `18,140` / `367,152` (**20.24×**) |
+| `xmem_k6` (`16,384`) | `9,225` / `36,039` (**3.91×**) | `16,653` / `100,757` (**6.05×**) | `21,005` / `185,338` (**8.82×**) | `20,626` / `237,889` (**11.53×**) | `17,054` / `349,924` (**20.52×**) |
+| `sc_d3` (`16,384`, leaky) | `3,723` / `5,509` (**1.48×**) | `9,288` / `13,618` (**1.47×**) | `20,878` / `31,964` (**1.53×**) | `30,903` / `59,355` (**1.92×**) | `37,060` / `90,964` (**2.45×**) |
+| `sc_d5` (`4,096`, leaky) | `900` / `843` (`0.94×`) | `1,953` / `1,512` (`0.77×`) | `3,348` / `2,473` (`0.74×`) | `4,760` / `3,379` (`0.71×`) | `4,716` / `4,245` (`0.90×`) |
+| `sc_d7` (`2,048`, leaky) | `262` / `173` (`0.66×`) | `238` / `260` (`1.09×`) | `621` / `352` (`0.57×`) | `1,103` / `384` (`0.35×`) | — |
+| `rand_n10` (`512`) | `933` / `879` (`0.94×`) `[terms]` | `913` / `827` (`0.91×`) `[terms]` | `1,159` / `1,099` (`0.95×`) `[terms]` | — | — |
+| `rand_n12` (`256`) | `201` / `178` (`0.89×`) `[terms]` | `243` / `230` (`0.95×`) `[terms]` | `282` / `278` (`0.99×`) `[terms]` | — | — |
+| `w2m_p3e-4` (`32,768`) | `1,066` / `20,801` (**19.51×**) | `4,066` / `51,167` (**12.58×**) | `8,431` / `96,233` (**11.41×**) | `11,546` / `135,684` (**11.75×**) | `12,598` / `162,447` (**12.89×**) |
+| `w2m_p1e-3` (`32,768`) | `1,107` / `16,262` (**14.69×**) | `3,146` / `36,703` (**11.67×**) | `6,595` / `65,886` (**9.99×**) | `9,908` / `91,529` (**9.24×**) | `10,699` / `108,544` (**10.15×**) |
+| `w2m_p3e-3` (`32,768`) | `1,028` / `10,956` (**10.66×**) | `2,198` / `21,162` (**9.63×**) | `4,673` / `32,423` (**6.94×**) | `6,261` / `41,443` (**6.62×**) | `6,802` / `45,265` (**6.65×**) |
+| `w2m_p1e-2` (`32,768`) | `766` / `5,240` (**6.84×**) | `1,684` / `7,767` (**4.61×**) | `2,297` / `9,962` (**4.34×**) | `2,619` / `10,827` (**4.13×**) | `2,840` / `11,347` (**4.00×**) |
+| `w2m_loss1e3` (`32,768`, `fast`) | `909` / `4,916` (**5.41×**) | `1,813` / `11,149` (**6.15×**) | `3,601` / `20,559` (**5.71×**) | `5,789` / `32,803` (**5.67×**) | `6,848` / `43,595` (**6.37×**) |
 
-### Table 4 — Cross-Engine Identical-Shots Verification (`check_identical_shots.py`)
+### Table 4 — Cross-Engine Identical-Shots Verification (`0fb88e9`, `check_identical_shots.py`)
 
-Same seed, `_engine="branches"` vs `_engine="terms", _lockstep=True`:
+Same seed, `_engine="branches"` vs `_engine="terms", _lockstep=True` (all 6 commands above; every
+row ran with `switched_batches = 0`):
 
 | Workload | Options | Shots Agreed | Record Bits Agreed | Mismatches |
 |---|---|---:|---:|---:|
@@ -164,10 +247,35 @@ Same seed, `_engine="branches"` vs `_engine="terms", _lockstep=True`:
 | `w2m_loss1e3.stim` (`seed=201..203`) | `fast_leakage` (`102,400`) + default (`16,384`) + `fast+es` (`16,384`) | `135,168 / 135,168` | `1,892,352 / 1,892,352` | `0` |
 | **Total** | | **`256,128 / 256,128`** | **`3,671,296 / 3,671,296`** | **`0`** |
 
+### Largest Measured Numerical Deviations & Target 14 Code Size (`0fb88e9`)
+
+- **V5 (beyond 20 axes, 21–24 qubits vs independent dense statevector `_DenseSV24`):** largest Born
+  probability difference **`1.27e-11`** (`ccz8`: `1.27e-11`, `ccz7`: `4.38e-13`, `ccz5_t6`:
+  `4.60e-14`, `ident24`: `0.00e+00`; bound `< 1e-10`).
+- **V7 (`run_direct` replay on mixed sparse noise + `M(0.2)` and `xmem_t(6)`):** largest per-step
+  Born probability difference **`2.22e-16`**, largest quantum log-mass difference **`1.78e-15`**,
+  largest total log-mass difference **`1.78e-15`** (`circ_mix` with `M(0.2)`: `2.22e-16` /
+  `8.88e-16` / `1.78e-15`; `xmem_t(6)`: `2.22e-16` / `1.78e-15` / `1.78e-15`; bound `< 1e-10`).
+- **T14c authors' `w2m_p1e3.stim` replay (16 shots, `requested_outcomes` pinned):** largest
+  per-step Born probability difference **`9.99e-16`**, largest quantum log-mass difference
+  **`1.22e-15`**, largest total log-mass difference **`1.33e-15`**.
+- **T14a (`320` random `n=1..8` states vs vendored `bqfe` oracle):** largest dense amplitude
+  difference **`0.00e+00`**, largest scalar phase/factor difference **`3.14e-16`** (bound `< 1e-12`).
+- **T14c (`16q` 256 shots + `20` random `n=3..6` circuits vs vendored `bsm` oracle):** largest
+  probability difference **`1.11e-15`** (`5.00e-16` on `16q`, `1.11e-15` on `20` random), largest
+  branch state weight difference **`1.45e-15`** (`5.02e-16` on `16q`, `1.45e-15` on `20` random;
+  bound `< 1e-12`).
+- **Target 14 line counts (`wc -l` at `0fb88e9`):**
+  - `src/stimside/_native/branch_kernels.hpp`: **`4,470`** lines (target ~4,200 — **missed**, +270)
+  - `src/stimside/_native/branch_kernels.py`: **`838`** lines (target ~950 — **met**)
+  - `src/stimside/_magic/branch_backend.py`: **`987`** lines (target ~850 — **missed**, +137)
+  - Context files: `src/stimside/_magic/sparse_noise.py`: `699` lines; `src/stimside/simulator_magic.py`: `3,790` lines.
+
 ### Sanitizer Verification Recipe (V9)
 
 ```bash
-# Run in a clean copy or remove cached .so/.build_id files first so CXX takes effect:
+# Run in a clean export (with an isolated TMPDIR so branch_test_api also builds fresh under CXX):
+export TMPDIR=/tmp/stimside_asan_tmp && mkdir -p "$TMPDIR"
 export CXX="g++ -fsanitize=address,undefined -fno-omit-frame-pointer -g"
 export LD_PRELOAD="$(g++ -print-file-name=libasan.so) $(g++ -print-file-name=libstdc++.so.6)"
 export ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1
@@ -178,7 +286,9 @@ PYTHONPATH=src python -B -m pytest -q -o cache_dir=/tmp/pytest_asan \
     src/stimside/_magic/branch_store_test.py \
     src/stimside/simulator_magic_branch_test.py \
     src/stimside/simulator_magic_branch_counters_test.py \
-    src/stimside/simulator_magic_branch_leakage_test.py
+    src/stimside/simulator_magic_branch_leakage_test.py \
+    src/stimside/_native/magic_engine_block_hostile_test.py \
+    src/stimside/simulator_magic_block_engine_test.py
 ```
 
 ## Related checks that are NOT here

@@ -345,7 +345,8 @@ def _run_p1_p3(w2m_p: Path, w2m_l: Path, rounds: int, records: list[dict]) -> No
     b2 = _med(res2["p2_branch_cold"], ("metrics", "shots_per_s"))
     print(f"P2 (cold 49k shots, B=4096): terms={t2:,.1f} sps | branch_cold={b2:,.1f} ({b2/t2:.2f}x, rss={_med(res2['p2_branch_cold'], ('run','rss_mb')):.1f} MiB)")
 
-    # P3 + Target 7/9: w2m_loss1e3, B=4096, 50 batches (204,800 shots) for terms/default/fast + 120 batches memory check
+    # P3 + Target 7/9: w2m_loss1e3, B=4096, 50 batches (204,800 shots) for terms/default/fast
+    # (see --mode p3mem for the 120-batch / 250-batch memory check)
     p3_cfgs = [
         {"label": "p3_terms_fast", "figure": "P3", "workload_id": "w2m_loss1e3", "workload": {"kind": "file", "path": str(w2m_l), "has_loss": True},
          "engine": "terms", "batch_size": 4096, "batches": 50, "fast_leakage": True, "params": {"p": 1e-3, "p_loss": 1e-3}},
@@ -387,6 +388,33 @@ def _run_p1_p3(w2m_p: Path, w2m_l: Path, rounds: int, records: list[dict]) -> No
         print(
             f"p={p_val:5.0e}: states full={sf:7.0f} (clears={cf}) es={se:7.0f} (clears={ce}, {100*se/max(1,sf):4.1f}%) | "
             f"ms/batch full={mf:6.2f} es={me:6.2f} ({mf/me:.2f}x)"
+        )
+
+
+def _run_p3_mem(w2m_l: Path, rounds: int, records: list[dict]) -> None:
+    print(f"=== P3 Memory Check (w2m_loss1e3, fast_leakage=True, B=4096, {rounds} round(s), cores={_pinned_cores()}) ===")
+    cfgs = [
+        {"label": "p3_mem_491k", "figure": "P3_mem", "workload_id": "w2m_loss1e3",
+         "workload": {"kind": "file", "path": str(w2m_l), "has_loss": True},
+         "engine": "branches", "batch_size": 4096, "batches": 120, "fast_leakage": True, "probe": True,
+         "params": {"p": 1e-3, "p_loss": 1e-3, "shots": 491520}},
+        {"label": "p3_mem_1m", "figure": "P3_mem", "workload_id": "w2m_loss1e3",
+         "workload": {"kind": "file", "path": str(w2m_l), "has_loss": True},
+         "engine": "branches", "batch_size": 4096, "batches": 250, "fast_leakage": True, "probe": True,
+         "params": {"p": 1e-3, "p_loss": 1e-3, "shots": 1024000}},
+    ]
+    res = _interleaved(cfgs, rounds, 351, records)
+    for lbl in ("p3_mem_491k", "p3_mem_1m"):
+        sps = _med(res[lbl], ("metrics", "shots_per_s"))
+        rss = _med(res[lbl], ("run", "rss_mb"))
+        pk = max(r["metrics"]["peak_branches"] for r in res[lbl])
+        sw = max(r["metrics"]["switched_batches"] for r in res[lbl])
+        st = int(_med(res[lbl], ("metrics", "store_states")))
+        sb = _med(res[lbl], ("metrics", "store_bytes")) / (1024.0 * 1024.0)
+        cl = int(_med(res[lbl], ("metrics", "store_clears")))
+        print(
+            f"P3mem {lbl:12s}: {sps:9,.1f} sps | peak={pk} switched={sw} "
+            f"states={st:,} store={sb:.1f} MiB clears={cl} rss={rss:.1f} MiB"
         )
 
 
@@ -456,7 +484,7 @@ def _run_sweep(w2m_p: Path | None, w2m_l: Path | None, rounds: int, records: lis
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--worker-json", type=str, default=None, help=argparse.SUPPRESS)
-    ap.add_argument("--mode", choices=("p1-p3", "sweep", "targets", "all"), default="targets")
+    ap.add_argument("--mode", choices=("p1-p3", "p3mem", "sweep", "targets", "all"), default="targets")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--w2m-p1e3", type=Path, default=None)
     ap.add_argument("--w2m-loss1e3", type=Path, default=None)
@@ -476,6 +504,10 @@ def main(argv: list[str] | None = None) -> int:
         if w2m_p is None or w2m_l is None:
             ap.error("--mode p1-p3 requires --w2m-p1e3 and --w2m-loss1e3 (or STIMSIDE_W2M_P1E3 / STIMSIDE_W2M_LOSS1E3)")
         _run_p1_p3(w2m_p, w2m_l, args.rounds, records)
+    if args.mode == "p3mem":
+        if w2m_l is None:
+            ap.error("--mode p3mem requires --w2m-loss1e3 (or STIMSIDE_W2M_LOSS1E3)")
+        _run_p3_mem(w2m_l, args.rounds, records)
     if args.mode in ("sweep", "all"):
         _run_sweep(w2m_p, w2m_l, args.rounds, records)
     if args.jsonl is not None:
