@@ -1,17 +1,11 @@
 import abc
-import dataclasses
-from typing import Union, TypeVar, TYPE_CHECKING, Generic
+from typing import Any, Generic, TypeVar
 
 import stim  # type: ignore[import-untyped]
 
-if TYPE_CHECKING:
-    from stimside.simulator_flip import FlipsideSimulator
-    from stimside.simulator_tableau import TablesideSimulator
-
-T = TypeVar("T")
+T = TypeVar("T", contravariant=True)
 
 
-@dataclasses.dataclass
 class OpHandler(abc.ABC, Generic[T]):
     """An object defining an extra behaviours in a stim circuit.
 
@@ -25,6 +19,7 @@ class OpHandler(abc.ABC, Generic[T]):
     owns and controls, which can hold state specific to that CompiledSampler instance.
     """
 
+    @abc.abstractmethod
     def compile_op_handler(
         self, *, circuit: stim.Circuit, batch_size: int
     ) -> "CompiledOpHandler[T]":
@@ -63,25 +58,25 @@ class CompiledOpHandler(abc.ABC, Generic[T]):
         raise NotImplementedError
 
 
-class _TrivialOpHandler(OpHandler[Union["FlipsideSimulator", "TablesideSimulator"]]):
+class TrivialOpHandler(OpHandler[Any]):
+    """Pass-through op handler implementing no tag semantics."""
+
     def compile_op_handler(
         self, *, circuit: stim.Circuit, batch_size: int
-    ) -> "CompiledOpHandler[Union['FlipsideSimulator', 'TablesideSimulator']]":
+    ) -> "CompiledOpHandler[Any]":
         return _TrivialCompiledOpHandler()
 
 
-class _TrivialCompiledOpHandler(
-    CompiledOpHandler[Union["FlipsideSimulator", "TablesideSimulator"]]
-):
+class _TrivialCompiledOpHandler(CompiledOpHandler[Any]):
 
-    def handle_op(
-        self,
-        op: stim.CircuitInstruction,
-        sss: Union["FlipsideSimulator", "TablesideSimulator"],
-    ) -> None:
+    def handle_op(self, op: stim.CircuitInstruction, sss: Any) -> None:
         """Given an operation, manipulate the given simulator to perform that operation."""
-        return
+        if hasattr(sss, "_do_bare_instruction"):
+            sss._do_bare_instruction(op)
+        elif hasattr(sss, "do_on_flip_simulator"):
+            sss.do_on_flip_simulator(op)
 
     def clear(self) -> None:
         """clear any stored state, ready for a new simulation."""
         return
+
