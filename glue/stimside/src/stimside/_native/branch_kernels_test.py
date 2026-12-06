@@ -1161,7 +1161,14 @@ def test_t14c_bsm_differential_inrepo_and_random_circuits() -> None:
 
 
 def test_t14c_optional_authors_circuit_env_replay() -> None:
-    """Optional replay of the authors' circuit when `STIMSIDE_AUTHORS_CIRCUIT` is set in env."""
+    """Optional replay of the authors' circuit when `STIMSIDE_AUTHORS_CIRCUIT` is set in env.
+
+    Each shot is replayed through `run_direct` along the branch engine's trace. The pinned record
+    makes the replayed record equal the engine's by construction, so the replay is checked against
+    the engine instead: every step probability the engine recorded must equal the reference's, and
+    the engine's branch mass the product of the reference probabilities. A corrupted copy of one
+    shot's trace must fail the same check.
+    """
     env_path = os.environ.get("STIMSIDE_AUTHORS_CIRCUIT", "").strip()
     if not env_path:
         pytest.skip("Set STIMSIDE_AUTHORS_CIRCUIT=/path/to/w2m_p1e3.stim to run authors' circuit replay")
@@ -1171,15 +1178,16 @@ def test_t14c_optional_authors_circuit_env_replay() -> None:
     from stimside._magic.trajectory import run_direct
 
     circ = _stim.Circuit.from_file(env_path)
-    sim = MagicsideSimulator(circ, batch_size=16, seed=42, _engine="branches", _probe=False)
+    n_shots = 256  # 16 shots hold only 2 steps with 0 < p < 1
+    sim = MagicsideSimulator(circ, batch_size=n_shots, seed=42, _engine="branches", _probe=False)
     sim._enable_branch_trace(True)
     sim.run()
     tr = sim._get_branch_trace()
     assert tr is not None
     recs = sim.get_final_measurement_records()
     plan = compile_direct(circ)
-    for s in range(16):
-        shot_tr = tr.for_shot(s)
+
+    def check_shot(shot_tr: dict[str, Any], s: int) -> int:
         res = run_direct(
             plan,
             pauli_noise_trace=shot_tr["pauli_noise_trace"],
@@ -1188,6 +1196,28 @@ def test_t14c_optional_authors_circuit_env_replay() -> None:
             requested_outcomes=shot_tr["requested_outcomes"],
         )
         assert np.array_equal(res.measurements, recs[s])
+        assert len(res.born_masses) == len(shot_tr["step_probs"])
+        log_mass_ref, n_uncertain = 0.0, 0
+        for (m_r, z0, z1, z_in), (m_b, q_b, p_b) in zip(res.born_masses, shot_tr["step_probs"]):
+            assert m_r == m_b
+            p_ref = (z1 if q_b else z0) / z_in
+            assert math.isclose(p_b, p_ref, rel_tol=1e-10, abs_tol=1e-12), (s, m_b, p_b, p_ref)
+            log_mass_ref += math.log(max(p_ref, 1e-300))
+            n_uncertain += int(1e-9 < p_ref < 1.0 - 1e-9)
+        assert abs(math.log(sim.get_branch_mass(s)) - log_mass_ref) < 1e-10, s
+        return n_uncertain
+
+    n_uncertain = sum(check_shot(tr.for_shot(s), s) for s in range(n_shots))
+    assert n_uncertain >= 20, f"only {n_uncertain} steps with 0 < p < 1 were checked"
+
+    # Negative control: a recorded probability changed from 1 to 0.9 must be rejected.
+    bad = dict(tr.for_shot(0))
+    steps = list(bad["step_probs"])
+    k = next(i for i, (_, _, p) in enumerate(steps) if p > 1.0 - 1e-12)
+    steps[k] = (steps[k][0], steps[k][1], 0.9)
+    bad["step_probs"] = steps
+    with pytest.raises(AssertionError):
+        check_shot(bad, 0)
 
 
 # =============================================================================================

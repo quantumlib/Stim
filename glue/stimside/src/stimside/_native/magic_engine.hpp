@@ -1353,6 +1353,10 @@ int32_t mbe_abi_v5() {
 // v6 adds mbe_measure_step and mbe_apply_pauli_noise_batch.
 int32_t mbe_abi_v6() { return 6; }
 
+// v7: bit 1 of mbe_apply_block's `dedupe` requests the strict per-step `max_components` check,
+// which a v6 library would ignore.
+int32_t mbe_abi_v7() { return 7; }
+
 size_t mbe_live_engines() {
     return g_live_engines.load();
 }

@@ -733,11 +733,11 @@ def test_the_wrapper_binds_the_current_sentinel_and_every_earlier_entry_point(
 
     monkeypatch.setattr(me, "get_lib", fake_get_lib)
     assert me.get_magic_engine_lib() == "lib"
-    assert seen["sentinel"] == "mbe_abi_v6" and seen["stem"] == "magic_kernels"
+    assert seen["sentinel"] == "mbe_abi_v7" and seen["stem"] == "magic_kernels"
     names = [n for n, _, _ in seen["specs"]]
     assert {"mbe_abi_v4", "mbe_measure_split", "mbe_measure_finish"} <= set(names)  # S5a kept
     assert {"mbe_peek", "mbe_postselect", "mbe_unmatched_apply"} <= set(names)  # S5b added
-    assert all(f"mbe_abi_v{k}" in names for k in (1, 2, 3, 4, 5))
+    assert all(f"mbe_abi_v{k}" in names for k in (1, 2, 3, 4, 5, 6))
 
 
 def test_a_negative_projected_mass_beyond_tolerance_raises_the_reference_error() -> None:

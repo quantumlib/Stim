@@ -53,12 +53,12 @@ def _hpp_prototypes() -> dict[str, tuple[str, list[str]]]:
 
 def test_specs_match_the_c_prototypes_and_every_pointer_is_bound_c_void_p() -> None:
     protos = _hpp_prototypes()
-    assert {n for n, _, _ in me._SPECS} == set(protos) and len(protos) == 28
+    assert {n for n, _, _ in me._SPECS} == set(protos) and len(protos) == 29
     assert all(n.startswith("mbe_") for n in protos)
     lib = me.get_magic_engine_lib()
     abis = (lib.mbe_abi_v1(), lib.mbe_abi_v2(), lib.mbe_abi_v3(), lib.mbe_abi_v4(),
-            lib.mbe_abi_v5(), lib.mbe_abi_v6())
-    assert abis == (1, 2, 3, 4, 5, 6)
+            lib.mbe_abi_v5(), lib.mbe_abi_v6(), lib.mbe_abi_v7())
+    assert abis == (1, 2, 3, 4, 5, 6, 7)
     n_ptr = 0
     for name, (ret, params) in protos.items():
         fn = getattr(lib, name)

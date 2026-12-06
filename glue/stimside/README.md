@@ -483,8 +483,9 @@ print(res_fault.diagnostics.peak_terms, res_fault.diagnostics.cache_hits)
     draw schedule), checks that all measurement columns completed before the tripping instruction
     agree bit for bit, and delivers the batch (staying on lockstep terms after 8 tripped batches
     with a second warning). After a probe or switch hand-over, the term engine runs with a handover
-    term budget of **`4,096`** terms per shot (`_DEFAULT_HANDOVER_TERM_MAX_COMPONENTS`, checked
-    before expanding remaining block steps or fanning out copies), raising
+    term budget of **`4,096`** terms per shot (`_DEFAULT_HANDOVER_TERM_MAX_COMPONENTS`), or of the
+    caller's explicit `max_components` if that is larger (checked before expanding remaining block
+    steps or fanning out copies), raising
     `QueryBudgetExceededError` naming both limits rather than OOMing on circuits like 9 disjoint
     `I[CCZ]`; direct unbudgeted `_engine="terms"` runs remain uncapped. With `_lockstep=True` on
     `_engine="terms"`, both engines produce identical measurement records for the same seed

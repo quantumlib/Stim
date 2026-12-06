@@ -80,8 +80,9 @@ All notable user-visible changes to `stimside` are documented in this file.
   `on_budget_exceeded="raise"` is passed) and probe work limit `1_500_000`, pre-sampling probe and
   mid-sampling lockstep switch (`_lockstep=True`, `_probe`, `MagicsideEngineWarning`, comparing
   only measurement columns completed before the tripping instruction), symmetric warm/cold merged
-  cap checks on cache hits and peeks, pre-expansion/pre-fanout term-engine cap enforcement with a
-  `4,096`-term handover budget after branch-to-term hand-over (leaving unbudgeted term-engine runs
+  cap checks on cache hits and peeks, pre-expansion/pre-fanout term-engine cap enforcement
+  (native ABI `mbe_abi_v7`) with a `4,096`-term handover budget after branch-to-term hand-over, or
+  the caller's explicit `max_components` if larger (leaving unbudgeted term-engine runs
   unchanged), `fast_leakage=True` acceleration on `I[CCZ]` circuits (in both engines) with
   warn-once leaked-`I[T]` warnings, sparse noise sampling, opt-in early stop
   (`_postselected_detectors`, `_early_stop`, `_get_parked_mask()`), lazy Clifford frame & cached

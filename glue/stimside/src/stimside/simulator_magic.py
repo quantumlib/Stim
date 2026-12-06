@@ -1846,7 +1846,11 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             and not self._branch_raise_on_limit
         )
         if is_handover:
-            return int(_DEFAULT_HANDOVER_TERM_MAX_COMPONENTS), True
+            # An explicit max_components larger than the default also bounds the handed-over run.
+            cap = int(_DEFAULT_HANDOVER_TERM_MAX_COMPONENTS)
+            if self.max_components is not None:
+                cap = max(cap, int(self.max_components))
+            return cap, True
         return (self.max_components if self.on_budget_exceeded == "raise" else None), False
 
     def _handover_limit_description(self) -> str:

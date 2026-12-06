@@ -4297,6 +4297,47 @@ def test_r4_mid_sampling_switch_handover_budget_and_unbudgeted_term_unchanged(
 
 
 # ---------------------------------------------------------------------------
+# Round R10 (third audit): explicit max_components after a hand-over
+# ---------------------------------------------------------------------------
+
+
+def test_r10_2_explicit_max_components_raises_handover_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R10-2: after a probe hand-over the term budget is max(default, explicit max_components).
+
+    2 disjoint CCZ need 64 terms per shot (4 branches). The probe's work limit is lowered so that it
+    hands over, as random T circuits do at 14 and 16 qubits; the default budget is lowered to 16.
+    """
+    ccz2 = _disjoint_ccz_circuit(2)
+    ref = MagicsideSimulator(ccz2, batch_size=8, seed=5, _engine="terms")
+    ref.run()
+    rec_ref = ref.get_final_measurement_records()
+    monkeypatch.setattr(sm, "_DEFAULT_PROBE_WORK_LIMIT", 1)
+    monkeypatch.setattr(sm, "_DEFAULT_HANDOVER_TERM_MAX_COMPONENTS", 16)
+
+    def run(**kw: Any) -> MagicsideSimulator:
+        sim = MagicsideSimulator(ccz2, batch_size=8, seed=5, _engine="branches", **kw)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", sm.MagicsideEngineWarning)
+            sim.run()
+        return sim
+
+    # max_components covers the 64 terms: the handed-over run finishes, equal to the term engine.
+    for mc in (64, 128):
+        sim = run(max_components=mc)
+        cnt = sim._branch_counters()
+        assert cnt["engine_used"] == "terms" and cnt["probe"]["limit"] == "work", (mc, cnt)
+        assert np.array_equal(sim.get_final_measurement_records(), rec_ref), mc
+    # Otherwise the larger of the two budgets is enforced, and named in the error.
+    for kw, budget in (({"max_components": 32}, 32), ({"max_components": 8}, 16), ({}, 16)):
+        with pytest.raises(
+            QueryBudgetExceededError, match=rf"handover term budget of {budget} terms per shot"
+        ):
+            run(**kw)
+
+
+# ---------------------------------------------------------------------------
 # Post-Audit Fix Round Tests (R5 — D6 Bit-for-Bit State Merging)
 # ---------------------------------------------------------------------------
 

@@ -39,7 +39,7 @@ _F64_DT, _BOOL_DT = np.dtype(np.float64), np.dtype(np.bool_)
 
 # Pointer parameters are c_void_p, as for the magic_* kernels: callers pass integer addresses.
 _SPECS: tuple[AbiSpec, ...] = (
-    *((f"mbe_abi_v{v}", [], _I32) for v in range(1, 7)),
+    *((f"mbe_abi_v{v}", [], _I32) for v in range(1, 8)),
     ("mbe_live_engines", [], _SZ),
     ("mbe_create", [_SZ, _SZ, _DBL], _VP),
     ("mbe_destroy", [_VP], None),
@@ -74,7 +74,7 @@ def _resolve_magic_kernels_so(force_recompile: bool = False) -> Path:
 def get_magic_engine_lib(force_recompile: bool = False) -> ctypes.CDLL:
     """The shared library with the `mbe_*` ABI bound (compiled on first use if missing/stale)."""
     return get_lib(
-        sys.modules[__name__], "magic_kernels", "mbe_abi_v6", _SPECS,
+        sys.modules[__name__], "magic_kernels", "mbe_abi_v7", _SPECS,
         force_recompile=force_recompile,
     )
 
