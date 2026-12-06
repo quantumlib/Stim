@@ -1261,18 +1261,12 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                     if shots_l is None:
                         continue
                     p2 = PAULI_2Q_ORDER[k_p]
-                    if q0 == q1:
-                        ix = int(p2[0] in ("X", "Y")) ^ int(p2[1] in ("X", "Y"))
-                        iz = int(p2[0] in ("Z", "Y")) ^ int(p2[1] in ("Z", "Y"))
-                        if ix or iz:
-                            _apply_terms([(q0, "Y" if (ix and iz) else ("X" if ix else "Z"))], shots_l)
-                    else:
-                        terms_2 = []
-                        if p2[0] != "I":
-                            terms_2.append((q0, p2[0]))
-                        if p2[1] != "I":
-                            terms_2.append((q1, p2[1]))
-                        _apply_terms(terms_2, shots_l)
+                    terms_2 = []
+                    if p2[0] != "I":
+                        terms_2.append((q0, p2[0]))
+                    if p2[1] != "I":
+                        terms_2.append((q1, p2[1]))
+                    _apply_terms(terms_2, shots_l)
             elif sk == "CORR":
                 base, br_terms = step[1], step[2]
                 for k_p, terms_c in enumerate(br_terms):
@@ -1404,6 +1398,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         store = self._branch_store
         mc_cap = self._effective_branch_max_components()
         work_limit = int(_DEFAULT_PROBE_WORK_LIMIT)
+        saved_bg_cls = None if self.seed is not None else type(self.np_rng.bit_generator)
         saved_rng_state = None if self.seed is not None else copy.deepcopy(self.np_rng.bit_generator.state)
         use_fast_runner = (
             self._has_trivial_handler
@@ -1483,8 +1478,11 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
             if not use_fast_runner:
                 self._reset_probe_batch_state(restore_trace=True)
                 if saved_rng_state is not None:
-                    self.np_rng = np.random.default_rng()
+                    assert saved_bg_cls is not None
+                    if type(self.np_rng.bit_generator) is not saved_bg_cls:
+                        self.np_rng = np.random.Generator(saved_bg_cls())
                     self.np_rng.bit_generator.state = saved_rng_state
+                    self._bitgen_cache = None
                 else:
                     self._init_rngs()
             return
@@ -1539,7 +1537,11 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         self._branch_switched_to_terms = True
         self.clear()
         if saved_rng_state is not None:
+            assert saved_bg_cls is not None
+            if type(self.np_rng.bit_generator) is not saved_bg_cls:
+                self.np_rng = np.random.Generator(saved_bg_cls())
             self.np_rng.bit_generator.state = saved_rng_state
+            self._bitgen_cache = None
         self._started = True
 
     def _finish_tripped_batch_on_terms(
@@ -1554,7 +1556,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         if self._branch_store is not None:
             try:
                 _, last_b = self._branch_store.work_info()
-            except Exception:
+            except (RuntimeError, ValueError):
                 last_b = 0
         if self._branch_batch is not None and self._branch_batch.peak.size:
             last_b = max(last_b, int(self._branch_batch.peak.max()))
@@ -1566,7 +1568,6 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
         else:
             instr_str = "<end>"
 
-        self._switched_batches += 1
         if not self._branch_switch_warned:
             self._branch_switch_warned = True
             warnings.warn(
@@ -1614,6 +1615,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                     f"terms={bool(self._measurement_columns[j][s0])})"
                 )
 
+        self._switched_batches += 1
         if self._switched_batches >= _MAX_SWITCHED_BATCHES_BEFORE_STAY:
             if self._branch_store is not None:
                 self._branch_frozen_counters = self._live_branch_counters_dict()
@@ -2540,7 +2542,7 @@ class MagicsideSimulator(UnleakedToLeakedRecordsMixin, LeakageEventsRecorderMixi
                 self._fire_fault_channel_live(slot_idx, ch)
         elif apply_coords_op(op, self.qubit_coords, self.qubit_tags, self.coords_shifts):
             pass
-        elif op.tag == "" and op.name == "DETECTOR":
+        elif op.tag == "" and op.name == "DETECTOR" and self._postselected_det_mask is not None:
             self._on_detector_instruction(op)
         else:
             self._compiled_op_handler.handle_op(op=op, sss=self)

@@ -34,6 +34,7 @@
 #include <limits>
 #include <map>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -1977,13 +1978,16 @@ struct NodeRollbackGuard {
         uint32_t transient_peak,
         bool intern = true
     ) {
+        if (intern && n_intern_undos >= 2U) {
+            throw std::logic_error("NodeRollbackGuard undo capacity exceeded");
+        }
         bool was_new = false;
         MbrStore::InternUndo u{};
         const int64_t nid = st.push_node(
             branches, pend, transient_peak, intern,
-            (intern && n_intern_undos < 2U) ? &u : nullptr, &was_new
+            intern ? &u : nullptr, &was_new
         );
-        if (was_new && intern && n_intern_undos < 2U) {
+        if (was_new && intern) {
             intern_undos[n_intern_undos++] = std::move(u);
         }
         return nid;
@@ -3754,6 +3758,7 @@ int32_t mbr_store_clear(void* store) {
         if (store == nullptr) return mbr::kErrInvalidArg;
         mbr::MbrStore* st = mbr::store_of(store);
         st->seed_root();
+        st->last_budget_branches = 0U;
         st->store_clears += 1U;
         return mbr::kOk;
     });
@@ -3778,6 +3783,7 @@ int32_t mbr_store_set_work_limit(void* store, uint64_t work_limit) {
             st->work_limit = (work_limit > rem)
                 ? std::numeric_limits<uint64_t>::max()
                 : (st->work_count + work_limit);
+            st->last_budget_branches = 0U;
         }
         return mbr::kOk;
     });

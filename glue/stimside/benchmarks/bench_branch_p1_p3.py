@@ -261,7 +261,7 @@ def _run_worker(cfg: dict) -> dict:
             "engine_used": cnt["engine_used"] if cnt else "terms",
             "probe_tripped": (bool(cnt["probe"]["tripped"]) if isinstance(cnt["probe"], dict) else False) if cnt else None,
             "switched_batches": int(cnt["switched_batches"]) if cnt else None,
-            "parked_shots": int(cnt["parked_shots"]) if cnt else (int(np.count_nonzero(~sim._alive)) if sim._alive is not None else 0),
+            "parked_shots": int(cnt["parked_shots"]) if cnt else int(sim._parked_shots),
             "store_states": int(cnt["store_nodes"]) if cnt else None,
             "store_bytes": int(cnt["store_bytes_estimate"]) if cnt else None,
             "store_clears": int(cnt["store_clears"]) if cnt else None,

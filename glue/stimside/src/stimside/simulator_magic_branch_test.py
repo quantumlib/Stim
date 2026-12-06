@@ -4621,3 +4621,246 @@ def test_r6_skipped_gate_inverse_sign_direct() -> None:
             sim_t_iw_sv.state_vector(s, endian="little", normalize=True),
         ) < 1e-12
 
+
+# ---------------------------------------------------------------------------
+# Item R8 — Low-Severity Cleanups (Findings 9b, 10, 11a, 11c, 12d)
+# ---------------------------------------------------------------------------
+
+
+def test_r8_untagged_detector_reaches_custom_handler_when_early_stop_off() -> None:
+    """R8 (Finding 10): untagged DETECTOR reaches custom handle_op when early stop is off, and still parks when on."""
+    from stimside.op_handlers.abstract_op_handler import CompiledOpHandler
+
+    class _DetectorRecorder(CompiledOpHandler[Any]):
+        def __init__(self) -> None:
+            self.detectors_seen: list[str] = []
+
+        def handle_op(self, op: stim.CircuitInstruction, sss: Any) -> None:
+            if op.name == "DETECTOR":
+                self.detectors_seen.append(str(op))
+            sss._do_bare_instruction(op)
+
+        def clear(self) -> None:
+            return
+
+    circ = stim.Circuit("""
+        R 0
+        X_ERROR(0.5) 0
+        M 0
+        DETECTOR rec[-1]
+        H 0
+        I[T] 0
+        H 0
+        M 0
+    """)
+    for eng in ("terms", "branches"):
+        h = _DetectorRecorder()
+        sim = MagicsideSimulator(
+            circ,
+            compiled_op_handler=h,
+            batch_size=32,
+            seed=801,
+            _engine=eng,
+            _probe=False,
+        )
+        sim.run()
+        assert len(h.detectors_seen) == 1, (
+            f"engine={eng}: expected untagged DETECTOR to reach custom handler when _postselected_detectors=None"
+        )
+
+    # When _postselected_detectors IS set, early stop still intercepts DETECTOR and parks fired shots.
+    for eng in ("terms", "branches"):
+        sim_es = MagicsideSimulator(
+            circ,
+            batch_size=64,
+            seed=802,
+            _engine=eng,
+            _probe=False,
+            _postselected_detectors=[0],
+        )
+        sim_es.run()
+        dets = sim_es.get_detector_flips()
+        fired = int(dets[:, 0].sum())
+        assert fired > 0
+        assert sim_es._parked_shots == fired
+        if eng == "branches":
+            assert sim_es._branch_counters()["parked_shots"] == fired
+
+
+def test_r8_failed_prefix_check_does_not_increment_switched_batches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """R8 (Finding 11a): a rejected batch switch whose lockstep prefix check raises must not increment switched_batches."""
+    circ = stim.Circuit("""
+        R 0 1 2 3 4
+        H 0 1 2 3 4
+        I[T] 0
+        H 0
+        M 0
+        I[T] 1 2 3 4
+        CX 1 2 3 4 2 3
+        H 1 2 3 4
+        I[T] 1 2 3 4
+        H 1 2 3 4
+        M 1 2 3 4
+    """)
+    sim = MagicsideSimulator(circ, batch_size=16, seed=7, max_components=2, _engine="branches", _probe=False)
+    orig_proj = sm.MagicsideSimulator._project_substep_batch
+
+    def _broken_proj(self_s: MagicsideSimulator, rec: Any, *, negate_cmp: bool = False) -> np.ndarray:
+        out = orig_proj(self_s, rec, negate_cmp=negate_cmp)
+        if self_s._branch_fallback_batch_active and len(self_s._measurement_columns) == 0:
+            return ~out
+        return out
+
+    monkeypatch.setattr(sm.MagicsideSimulator, "_project_substep_batch", _broken_proj)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", sm.MagicsideEngineWarning)
+        with pytest.raises(RuntimeError, match="Lockstep prefix mismatch"):
+            sim.run()
+    assert sim._finished_running_circuit is False
+    assert sim._branch_counters()["switched_batches"] == 0
+
+
+def test_r8_unseeded_probe_preserves_non_pcg64_bit_generator() -> None:
+    """R8 (Finding 11c): unseeded probe (both passing and tripping) preserves non-PCG64 bit generators (e.g. MT19937)."""
+    # 1. Probe-passing circuit with batch_size=64 (exercises in-place probe path where use_fast_runner is False).
+    c_pass = stim.Circuit("""
+        R 0 1 2
+        H 0 1 2
+        DEPOLARIZE1(0.05) 0 1 2
+        I[T] 0 1
+        CX 0 1 1 2
+        H 0 1 2
+        M 0 1 2
+    """)
+    sim_p = MagicsideSimulator(c_pass, batch_size=64, seed=None, _engine="branches", _probe=True)
+    sim_p.np_rng = np.random.Generator(np.random.MT19937(12345))
+    sim_p.run()
+    assert type(sim_p.np_rng.bit_generator) is np.random.MT19937
+    assert sim_p._branch_counters()["engine_used"] == "branches"
+
+    sim_ref_b = MagicsideSimulator(c_pass, batch_size=64, seed=None, _engine="branches", _probe=False)
+    sim_ref_b.np_rng = np.random.Generator(np.random.MT19937(12345))
+    sim_ref_b.run()
+    assert np.array_equal(sim_p.get_final_measurement_records(), sim_ref_b.get_final_measurement_records())
+
+    # 2. Probe-tripping circuit (rand_n10 at default cap 256) with non-PCG64 bit generators (MT19937 and Philox).
+    c_trip = _random_t_cx(n=10, layers=12, p_t=0.25, seed=7, p_noise=0.002)
+    for bg_cls in (np.random.MT19937, np.random.Philox):
+        sim_t_probe = MagicsideSimulator(c_trip, batch_size=16, seed=None, _engine="branches", _probe=True)
+        sim_t_probe.np_rng = np.random.Generator(bg_cls(12345))
+        with warnings.catch_warnings(record=True) as wlog:
+            warnings.simplefilter("always")
+            sim_t_probe.run()
+        assert any(issubclass(w.category, sm.MagicsideEngineWarning) for w in wlog)
+        assert type(sim_t_probe.np_rng.bit_generator) is bg_cls
+        assert sim_t_probe._branch_counters()["engine_used"] == "terms"
+
+        sim_ref_t = MagicsideSimulator(c_trip, batch_size=16, seed=None, _engine="terms")
+        sim_ref_t.np_rng = np.random.Generator(bg_cls(12345))
+        sim_ref_t.run()
+        assert np.array_equal(
+            sim_t_probe.get_final_measurement_records(),
+            sim_ref_t.get_final_measurement_records(),
+        )
+
+
+def test_r8_last_budget_branches_reset_on_arm_and_clear_preserved_on_disarm() -> None:
+    """R8 (Finding 12d): last_budget_branches resets on arming (work_limit > 0) and clear(), preserved on disarm (0)."""
+    with bk.BranchStore(n_qubits=4, max_components=2) as st:
+        fx = np.zeros((1, 1), dtype=np.uint64)
+        fz = np.zeros((1, 1), dtype=np.uint64)
+        nodes = np.zeros(1, dtype=np.int64)
+        peaks = np.ones(1, dtype=np.int16)
+        # Queue 3 non-trivial pending T turns (X0, X1, X2); stabilizer rank of |T>^{\otimes 3} is 3 > cap 2.
+        rot_x = np.array([[1], [2], [4]], dtype=np.uint64)
+        rot_z = np.zeros((3, 1), dtype=np.uint64)
+        rot_k = np.zeros(3, dtype=np.uint8)
+        rot_e = np.array([1, 1, 1], dtype=np.uint8)
+        rot_fm = np.array([1, 2, 4], dtype=np.uint32)
+        mx = np.zeros(1, dtype=np.uint64)
+        mz = np.array([7], dtype=np.uint64)  # Z0 * Z1 * Z2 anticommutes with X0, X1, X2
+        out_p1 = np.zeros(1, dtype=np.float64)
+
+        def _trigger_budget() -> int:
+            nodes[0] = 0
+            peaks[0] = 1
+            st.batch_step_rotations(
+                1, bk.MBR_KIND_T, rot_x, rot_z, rot_x, rot_z, rot_k, rot_e, rot_fm, fx, fz, nodes, peaks
+            )
+            with pytest.raises(bk.BranchBudgetError):
+                st.batch_step_peek(2, mx, mz, 0, fx, fz, nodes, out_p1)
+            _, lb = st.work_info()
+            assert lb > 2, f"Expected last_budget_branches > 2 after BranchBudgetError, got {lb}"
+            return lb
+
+        _trigger_budget()
+
+        # Arming (work_limit > 0) MUST reset last_budget_branches to 0.
+        st.set_work_limit(1000)
+        _, lb_armed = st.work_info()
+        assert lb_armed == 0, f"Expected set_work_limit(1000) to reset last_budget_branches, got {lb_armed}"
+
+        # Trigger again, then disarm (work_limit == 0): MUST preserve last_budget_branches for post-probe reads.
+        lb2 = _trigger_budget()
+        st.set_work_limit(0)
+        _, lb_disarmed = st.work_info()
+        assert lb_disarmed == lb2 and lb_disarmed > 2, (
+            f"Expected set_work_limit(0) to preserve last_budget_branches={lb2}, got {lb_disarmed}"
+        )
+
+        # clear() MUST reset last_budget_branches to 0.
+        st.clear()
+        _, lb_cleared = st.work_info()
+        assert lb_cleared == 0, f"Expected store.clear() to reset last_budget_branches, got {lb_cleared}"
+
+
+def test_r8_bench_harness_term_row_reports_cumulative_parked_shots(tmp_path: Path) -> None:
+    """R8 (Finding 9b): bench_branch_p1_p3.py term rows report cumulative parked_shots across all batches."""
+    src_dir = Path(__file__).resolve().parents[1]
+    bench_script = Path(__file__).resolve().parents[2] / "benchmarks" / "bench_branch_p1_p3.py"
+    if not bench_script.is_file():
+        pytest.skip("benchmarks/ directory not present (wheel-only install)")
+
+    stim_file = tmp_path / "r8_early_stop.stim"
+    stim_file.write_text(
+        "R 0\nX_ERROR(0.75) 0\nM 0\nDETECTOR rec[-1]\nH 0\nI[T] 0\nH 0\nM 0\n",
+        encoding="utf-8",
+    )
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(src_dir),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "OMP_NUM_THREADS": "1",
+    }
+    B = 32
+    n_batches = 3
+    total_shots = B * n_batches
+    for eng in ("terms", "branches"):
+        cfg = {
+            "figure": "r8_test",
+            "workload_id": "r8_early_stop",
+            "workload": {"kind": "file", "path": str(stim_file)},
+            "engine": eng,
+            "batch_size": B,
+            "batches": n_batches,
+            "seed": 77,
+            "early_stop": True,
+            "probe": False,
+        }
+        proc = subprocess.run(
+            [sys.executable, "-B", str(bench_script), "--worker-json", json.dumps(cfg)],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=60,
+            check=False,
+        )
+        assert proc.returncode == 0, f"eng={eng} rc={proc.returncode}\n{proc.stdout}\n{proc.stderr}"
+        row = json.loads(proc.stdout.strip().splitlines()[-1])
+        expected_parked = total_shots - int(row["metrics"]["accepted"])
+        assert expected_parked > B, f"Test circuit should park > {B} shots over {n_batches} batches, got {expected_parked}"
+        assert int(row["metrics"]["parked_shots"]) == expected_parked, (
+            f"eng={eng}: expected cumulative parked_shots={expected_parked}, got {row['metrics']['parked_shots']}"
+        )
+
+
