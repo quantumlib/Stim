@@ -304,20 +304,20 @@ TEST(export_qasm, export_qasm_all_operations_v3) {
     ASSERT_EQ(out.str(), R"QASM(OPENQASM 3.0;
 include "stdgates.inc";
 gate cxyz q0 { U(pi/2, 0, pi/2) q0; }
-gate czyx q0 { U(pi/2, pi/2, pi/2) q0; }
-gate cnxyz q0 { U(pi/2, pi/2, pi/2) q0; }
+gate czyx q0 { U(pi/2, pi/2, pi) q0; }
+gate cnxyz q0 { U(pi/2, pi, pi/2) q0; }
 gate cxnyz q0 { U(pi/2, 0, -pi/2) q0; }
-gate cxynz q0 { U(pi/2, pi/2, -pi/2) q0; }
+gate cxynz q0 { U(pi/2, pi, -pi/2) q0; }
 gate cnzyx q0 { U(pi/2, -pi/2, 0) q0; }
-gate cznyx q0 { U(pi/2, -pi/2, pi/2) q0; }
+gate cznyx q0 { U(pi/2, -pi/2, pi) q0; }
 gate czynx q0 { U(pi/2, pi/2, 0) q0; }
-gate hxy q0 { U(pi/2, 0, pi/2) q0; }
+gate hxy q0 { U(pi, 0, pi/2) q0; }
 gate hyz q0 { U(pi/2, pi/2, pi/2) q0; }
-gate hnxy q0 { U(pi/2, 0, -pi/2) q0; }
-gate hnxz q0 { U(pi/2, pi/2, 0) q0; }
+gate hnxy q0 { U(pi, 0, -pi/2) q0; }
+gate hnxz q0 { U(pi/2, pi, 0) q0; }
 gate hnyz q0 { U(pi/2, -pi/2, -pi/2) q0; }
 gate sy q0 { U(pi/2, 0, 0) q0; }
-gate sydg q0 { U(pi/2, pi/2, pi/2) q0; }
+gate sydg q0 { U(pi/2, pi, pi) q0; }
 gate cxswap q0, q1 { cx q1, q0; cx q0, q1; }
 gate czswap q0, q1 { h q0; cx q0, q1; cx q1, q0; h q1; }
 gate iswap q0, q1 { h q0; cx q0, q1; cx q1, q0; h q1; s q1; s q0; }
@@ -548,20 +548,20 @@ TEST(export_qasm, export_qasm_all_operations_v2) {
     ASSERT_EQ(out.str(), R"QASM(OPENQASM 2.0;
 include "qelib1.inc";
 gate cxyz q0 { U(pi/2, 0, pi/2) q0; }
-gate czyx q0 { U(pi/2, pi/2, pi/2) q0; }
-gate cnxyz q0 { U(pi/2, pi/2, pi/2) q0; }
+gate czyx q0 { U(pi/2, pi/2, pi) q0; }
+gate cnxyz q0 { U(pi/2, pi, pi/2) q0; }
 gate cxnyz q0 { U(pi/2, 0, -pi/2) q0; }
-gate cxynz q0 { U(pi/2, pi/2, -pi/2) q0; }
+gate cxynz q0 { U(pi/2, pi, -pi/2) q0; }
 gate cnzyx q0 { U(pi/2, -pi/2, 0) q0; }
-gate cznyx q0 { U(pi/2, -pi/2, pi/2) q0; }
+gate cznyx q0 { U(pi/2, -pi/2, pi) q0; }
 gate czynx q0 { U(pi/2, pi/2, 0) q0; }
-gate hxy q0 { U(pi/2, 0, pi/2) q0; }
+gate hxy q0 { U(pi, 0, pi/2) q0; }
 gate hyz q0 { U(pi/2, pi/2, pi/2) q0; }
-gate hnxy q0 { U(pi/2, 0, -pi/2) q0; }
-gate hnxz q0 { U(pi/2, pi/2, 0) q0; }
+gate hnxy q0 { U(pi, 0, -pi/2) q0; }
+gate hnxz q0 { U(pi/2, pi, 0) q0; }
 gate hnyz q0 { U(pi/2, -pi/2, -pi/2) q0; }
 gate sy q0 { U(pi/2, 0, 0) q0; }
-gate sydg q0 { U(pi/2, pi/2, pi/2) q0; }
+gate sydg q0 { U(pi/2, pi, pi) q0; }
 gate cxswap q0, q1 { cx q1, q0; cx q0, q1; }
 gate czswap q0, q1 { h q0; cx q0, q1; cx q1, q0; h q1; }
 gate iswap q0, q1 { h q0; cx q0, q1; cx q1, q0; h q1; s q1; s q0; }
