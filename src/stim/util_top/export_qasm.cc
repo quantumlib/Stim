@@ -276,9 +276,9 @@ struct QasmExporter {
         out << "gate " << name << " q0 { U(";
         auto xyz = gate.to_euler_angles();
         std::array<const char *, 4> angles{"0", "pi/2", "pi", "-pi/2"};
-        out << angles[(int)round(xyz[0] / 3.14159265359f) & 3];
-        out << ", " << angles[(int)round(xyz[1] / 3.14159265359f) & 3];
-        out << ", " << angles[(int)round(xyz[2] / 3.14159265359f) & 3];
+        out << angles[(int)round(xyz[0] / 3.14159265359f * 2) & 3];
+        out << ", " << angles[(int)round(xyz[1] / 3.14159265359f * 2) & 3];
+        out << ", " << angles[(int)round(xyz[2] / 3.14159265359f * 2) & 3];
         out << ") q0; }\n";
     }
 
