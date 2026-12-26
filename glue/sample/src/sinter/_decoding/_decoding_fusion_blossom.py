@@ -1,6 +1,6 @@
 import math
 import pathlib
-from typing import Callable, List, TYPE_CHECKING, Tuple
+from typing import Callable, Dict, List, TYPE_CHECKING, Tuple
 
 import numpy as np
 import stim
@@ -159,24 +159,28 @@ def detector_error_model_to_fusion_blossom_solver_and_fault_masks(model: stim.De
         if len(dets) > 2:
             raise NotImplementedError(
                 f"Error with more than 2 symptoms can't become an edge or boundary edge: {dets!r}.")
-        if p > 0.5:
-            # fusion_blossom doesn't support negative edge weights.
-            # approximate them as weight 0.
-            p = 0.5
-        weight = math.log((1 - p) / p)
         mask = sum(1 << k for k in frame_changes)
-        edges.append((dets[0], dets[1], weight, mask))
+        # Combine errors with identical effects. The effect happens when an odd number of them occur.
+        key = (min(dets), max(dets), mask)
+        old_p = merged.get(key, 0.0)
+        merged[key] = old_p * (1 - p) + p * (1 - old_p)
 
     def handle_detector_coords(detector: int, coords: np.ndarray):
         pass
 
     num_detectors = model.num_detectors
-    edges: List[Tuple[int, int, float, int]] = []
+    merged: Dict[Tuple[int, int, int], float] = {}
     iter_flatten_model(
         model,
         handle_error=handle_error,
         handle_detector_coords=handle_detector_coords,
     )
+    edges: List[Tuple[int, int, float, int]] = []
+    for (a, b, mask), p in merged.items():
+        # fusion_blossom doesn't support negative edge weights.
+        # approximate them as weight 0.
+        p = min(p, 0.5)
+        edges.append((a, b, math.log((1 - p) / p), mask))
     max_weight = max(1e-4, max((w for _, _, w, _ in edges), default=1))
     rescaled_edges = [
         (a, b, round(w * 2**10 / max_weight) * 2)
